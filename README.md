@@ -116,6 +116,7 @@ Chat
 - `eca-chat-collapse-all-blocks`: Collapse all expandable blocks in current chat
 - `eca-chat-timeline`: Show user prompt history as a timeline
 - `eca-chat-load-older-history`: Load and prepend the previous (older) page of the chat's history, also reachable via the "Load older messages" link at the top of the chat. Bound to `C-c C-S-o`.
+- `eca-chat-dictate`: Dictate the prompt: tap to record and again to transcribe, or hold to talk; the ECA server transcribes with the provider of the chat's model and the text goes into the prompt, unsent. See [Voice dictation](#voice-dictation). While it records, `eca-chat-dictation-stop` (`RET`) transcribes and `eca-chat-dictation-cancel` (`C-g`) cancels.
 - `eca-chat-talk`: Use whisper.el to send a prompt via voice.
 - `eca-table-open`: Open the markdown table at point in a dedicated `*eca-table*` buffer where horizontal scrolling keeps the header aligned with the body, so wide tables can be read in full. Press `o` with point on any table to open it (the binding is scoped to the table, so it overrides `o` only there and works under evil/Doom too), or click `[o] open` on a wide table's action bar.
 - `eca-chat-save-to-file`: Save chat to a file.
@@ -212,6 +213,14 @@ Chat
 - `eca-chat-image-start-expanded`: Whether the images the assistant sends start expanded instead of compact (default `nil`).
 - `eca-chat-image-show-thumbnails`: Whether image mentions show inline as thumbnails right away (default `t`). When `nil` they show as text until `RET` toggles their thumbnail.
 - `eca-chat-image-thumbnail-size`: Max width and height in pixels of image mention thumbnails (default `200`).
+- `eca-chat-dictation-enabled`: Whether chats show the dictation button, before the prompt's `>`, when their model transcribes (default `t`). `eca-chat-dictate` works without it.
+- `eca-chat-dictation-symbol` / `eca-chat-dictation-symbol-tty`: The dictation button on graphic frames, when the font has it (default `🎙`), and on terminals (default `mic`). Shown with `eca-chat-dictation-face`, and `eca-chat-dictation-recording-face` while recording.
+- `eca-chat-dictation-language`: The language you dictate in, an ISO-639-1 code like `"en"`; `nil` (default) uses the server's `transcription.language`, else the provider detects it.
+- `eca-chat-dictation-max-seconds`: The longest dictation, transcribed once it's reached (default `300`).
+- `eca-chat-dictation-hold-delay`: Seconds within which a held key or button counts as held, not tapped (default `0.7`). It must exceed your system's delay before keys repeat, as Emacs sees no key releases, only the key repeating.
+- `eca-chat-dictation-release-delay`: Seconds the held key may not repeat before it counts as released (default `0.25`).
+- `eca-chat-dictation-record-command`: How to record the microphone: `nil` (default) uses ffmpeg, else sox's `rec`, else `arecord`; a function gets the WAV file to write and returns the command.
+- `eca-chat-dictation-ffmpeg-input`: The `(FORMAT . DEVICE)` ffmpeg records from; `nil` (default) picks the default microphone: `pulse` or `alsa` on GNU/Linux, `avfoundation` on macOS, the first `dshow` audio device on Windows.
 
 Completion
 
@@ -265,7 +274,9 @@ You can access the transient menu with common commands via `M-x eca-transient-me
 |-----------------------------------------------|------------------------------------|
 | Chat: clear                                   | <kbd>C-c</kbd> <kbd>C-l</kbd>      |
 | Chat: reset                                   | <kbd>C-c</kbd> <kbd>C-k</kbd>      |
-| Chat: talk                                    | <kbd>C-c</kbd> <kbd>C-t</kbd>      |
+| Chat: toggle trust                            | <kbd>C-c</kbd> <kbd>C-t</kbd>      |
+| Chat: dictate (tap, or hold to talk)          | <kbd>C-c</kbd> <kbd>C-SPC</kbd>    |
+| Chat: talk (whisper.el)                       | <kbd>C-c</kbd> <kbd>C-S-t</kbd>    |
 | Chat: select agent                            | <kbd>C-c</kbd> <kbd>C-S-b</kbd>    |
 | Chat: cycle agent                             | <kbd>C-c</kbd> <kbd>C-b</kbd>      |
 | Chat: select model                            | <kbd>C-c</kbd> <kbd>C-m</kbd>      |
@@ -275,7 +286,7 @@ You can access the transient menu with common commands via `M-x eca-transient-me
 | Chat: repeat last prompt                      | <kbd>C-c</kbd> <kbd>C-p</kbd>      |
 | Chat: clear prompt                            | <kbd>C-c</kbd> <kbd>C-d</kbd>      |
 | Chat: copy at point                           | <kbd>C-c</kbd> <kbd>C-w</kbd>      |
-| Chat: timeline                                | <kbd>C-c</kbd> <kbd>C-h</kbd>      |
+| Chat: timeline                                | <kbd>C-c</kbd> <kbd>C-S-h</kbd>    |
 | Chat: send prompt at chat buffer              | <kbd>C-c</kbd> <kbd>C-RET</kbd>    |
 | Chat: accept all pending tool calls           | <kbd>C-c</kbd> <kbd>C-a</kbd>      |
 | Chat: accept next pending tool call           | <kbd>C-c</kbd> <kbd>C-S-a</kbd>    |
@@ -316,13 +327,23 @@ Call `eca-chat-inline-prompt` from any buffer to ask about the region or code at
 
 Enable `eca-completion-mode` and call `eca-complete`.
 
-### Speech-to-Text support (Talk)
+### Voice dictation
 
-If you have [whisper.el](https://github.com/natrys/whisper.el/blob/master/whisper.el) installed you can use the `eca-chat-talk`
-command (or use the `C-t` keybinding) to talk to the Editor Code
+Speak your prompt instead of typing it. When the chat's model can transcribe audio (an OpenAI model with a ChatGPT login or an API key, or a Claude model with a Claude Max login), a `🎙` button shows before the prompt's `>`:
+
+- Click it to record and click again to transcribe, or hold it down while you talk and release it.
+- Or press <kbd>C-c</kbd> <kbd>C-SPC</kbd> (`eca-chat-dictate`): tap it to record and again to transcribe, or hold it while you talk. Emacs sees no key releases, only the key repeating while held, so a hold is told from a tap by `eca-chat-dictation-hold-delay`.
+- While it records, the button shows for how long, `RET` transcribes and `C-g` cancels; `⏳` shows while the server transcribes.
+
+The ECA server transcribes the recording with the provider of the chat's model, with the login or key you already have, and the text goes into the prompt at point, unsent, for you to review. Recording needs `ffmpeg` (or sox's `rec`, or `arecord`); see `eca-chat-dictation-ffmpeg-input` to pick a microphone and `eca-chat-dictation-record-command` for another recorder. It needs an ECA server newer than 0.175.1.
+
+### Speech-to-Text with whisper.el (Talk)
+
+To transcribe offline instead, with [whisper.el](https://github.com/natrys/whisper.el/blob/master/whisper.el) installed, use the `eca-chat-talk`
+command (or the <kbd>C-c</kbd> <kbd>C-S-t</kbd> keybinding) to talk to the Editor Code
 Assistant. This will record audio until you press `RET`. Then, the
-recorded audio will be transcribed to text and placed into the chat
-buffer.
+recorded audio will be transcribed to text, placed into the chat
+buffer and sent.
 
 We recommend to use the `small`, it is a good trade-off between
 accuracy and transcription speed.

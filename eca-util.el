@@ -187,7 +187,12 @@ Each function receives the session being deleted.")
   (providers nil)
 
   ;; Background jobs list from jobs/list and jobs/updated.
-  (jobs nil))
+  (jobs nil)
+
+  ;; The providers that transcribe audio (config/updated's
+  ;; chat.transcription): a chat dictates when its model's is one.
+  ;; Last, so code compiled against the slots before keeps their offsets.
+  (transcription-providers nil))
 
 (defun eca-find-root-for-buffer ()
   "Return the path that first matches the following:
@@ -824,6 +829,7 @@ paths and URLs do.  Its keymap inherits BASE-MAP."
       ("k" "Delete" eca-chat-delete)
       ("R" "Rename" eca-chat-rename)
       ("t" "Talk" eca-chat-talk)
+      ("D" "Dictate" eca-chat-dictate)
       ("i" "Compose prompt in buffer" eca-chat-compose)
       ("I" "Inline prompt at point" eca-chat-inline-prompt)
       ("T" "Toggle inline overlays" eca-chat-inline-toggle-overlays)

@@ -26,6 +26,95 @@
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
+(describe "eca config transcription"
+  (it "keeps the providers that transcribe, session-wide, until told others"
+    (let ((session (make-eca--session)))
+      (eca-config-updated
+       session '(:chat (:transcription (:providers ["openai" "anthropic"]))))
+      (expect (eca--session-transcription-providers session)
+              :to-equal '("openai" "anthropic"))
+      (eca-config-updated session '(:chat (:selectVariant "high")))
+      (expect (eca--session-transcription-providers session)
+              :to-equal '("openai" "anthropic"))
+      (eca-config-updated session '(:chat (:transcription (:providers []))))
+      (expect (eca--session-transcription-providers session) :to-be nil)))
+
+  (it "lets each chat dictate when its own model's provider transcribes"
+    (let ((session (make-eca--session :transcription-providers '("openai")))
+          a b)
+      (unwind-protect
+          (cl-letf (((symbol-function 'eca-chat--selection-session)
+                     (lambda () session)))
+            (setq a (eca-selection-test--make-chat session "A")
+                  b (eca-selection-test--make-chat session "B"))
+            (with-current-buffer a
+              (setq-local eca-chat--selected-model "openai/gpt-5"))
+            (with-current-buffer b
+              (setq-local eca-chat--selected-model "github-copilot/gpt-5"))
+            (expect (with-current-buffer a (eca-chat--transcription-available-p))
+                    :to-be t)
+            (expect (with-current-buffer b (eca-chat--transcription-available-p))
+                    :to-be nil)
+            ;; A session-wide update, e.g. after B picks a model before its
+            ;; first prompt, leaves each chat on its own model.
+            (eca-config-updated
+             session '(:chat (:variants [] :transcription (:providers ["openai"]))))
+            (expect (with-current-buffer a (eca-chat--transcription-available-p))
+                    :to-be t)
+            (expect (with-current-buffer b (eca-chat--transcription-available-p))
+                    :to-be nil)
+            (eca-config-updated session '(:chatId "B" :chat (:selectModel "openai/o3")))
+            (expect (with-current-buffer b (eca-chat--transcription-available-p))
+                    :to-be t))
+        (eca-selection-test--kill-buffers a b))))
+
+  (it "starts new chats on the session's model, its provider deciding"
+    (let ((session (make-eca--session
+                    :transcription-providers '("openai")
+                    :chat-default-model "github-copilot/gpt-5")))
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'eca-chat--selection-session)
+                   (lambda () session)))
+          (eca-chat--initialize-selection-state session)
+          (expect (eca-chat--transcription-available-p) :to-be nil)
+          (setf (eca--session-chat-default-model session) "openai/gpt-5")
+          (eca-chat--initialize-selection-state session)
+          (expect (eca-chat--transcription-available-p) :to-be t)))))
+
+  (it "follows `eca-chat-custom-model'"
+    (let ((session (make-eca--session :transcription-providers '("openai")))
+          (eca-chat-custom-model "openai/gpt-5"))
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'eca-chat--selection-session)
+                   (lambda () session)))
+          (setq-local eca-chat--selected-model "github-copilot/gpt-5")
+          (expect (eca-chat--transcription-available-p) :to-be t)))))
+
+  (it "reads the provider of provider/model ids only"
+    (expect (eca-chat--model-provider "openrouter/openai/gpt-4o")
+            :to-equal "openrouter")
+    (expect (eca-chat--model-provider "gpt-5") :to-be nil)
+    (expect (eca-chat--model-provider "/gpt-5") :to-be nil)
+    (expect (eca-chat--model-provider nil) :to-be nil))
+
+  (it "updates every chat's button when the providers change, a chat's when its model does"
+    (let ((session (make-eca--session))
+          (updated nil)
+          a b)
+      (unwind-protect
+          (progn
+            (setq a (eca-selection-test--make-chat session "A")
+                  b (eca-selection-test--make-chat session "B"))
+            (spy-on 'eca-chat--refresh-prompt-prefix
+                    :and-call-fake (lambda () (push (current-buffer) updated)))
+            (eca-config-updated
+             session '(:chat (:transcription (:providers ["openai"]))))
+            (expect updated :to-have-same-items-as (list a b))
+            (setq updated nil)
+            (eca-config-updated session '(:chatId "A" :chat (:selectModel "openai/o3")))
+            (expect updated :to-equal (list a)))
+        (eca-selection-test--kill-buffers a b)))))
+
 (describe "eca config chat scoping"
   (it "applies a top-level chatId update only to its chat"
     (let ((session

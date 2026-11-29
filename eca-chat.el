@@ -27,6 +27,7 @@
 (require 'eca-chat-expandable)
 (require 'eca-chat-context)
 (require 'eca-chat-image)
+(require 'eca-chat-dictation)
 
 (require 'evil nil t)
 
@@ -1237,6 +1238,9 @@ is a plist with :session :request :question :options :tool-call-id
 :allow-freeform, and :block-ov, the overlay of its block when it has
 no tool call block to render in.")
 
+(defvar-local eca-chat--prompt-answers-question nil
+  "Whether the prompt text answers a question: it shows its prefix then.")
+
 ;; Buffer-local caches for singleton overlays.  The chat buffer
 ;; contains a fixed set of overlays that are created once at chat
 ;; setup (prompt-area, prompt-field, progress-area, context-area,
@@ -1298,6 +1302,9 @@ and resume link are not left behind under the replayed messages.")
     (define-key map (kbd "C-c C-l") #'eca-chat-clear)
     (define-key map (kbd "C-c C-t") #'eca-chat-toggle-trust)
     (define-key map (kbd "C-c C-S-t") #'eca-chat-talk)
+    ;; Terminals send C-@ for C-SPC.
+    (define-key map (kbd "C-c C-SPC") #'eca-chat-dictate)
+    (define-key map (kbd "C-c C-@") #'eca-chat-dictate)
     (define-key map (kbd "C-c C-S-b") #'eca-chat-select-agent)
     (define-key map (kbd "C-c C-b") #'eca-chat-cycle-agent)
     (define-key map (kbd "C-c C-m") #'eca-chat-select-model)
@@ -1846,6 +1853,20 @@ doesn't show, and those run where the display must not change, see
     (-some-> (eca-chat--selection-session)
       (eca--session-chat-default-trust))))
 
+(defun eca-chat--model-provider (model)
+  "The provider of MODEL, \"provider/model\", or nil."
+  (when-let* (((stringp model))
+              (slash (string-search "/" model))
+              ((> slash 0)))
+    (substring model 0 slash)))
+
+(defun eca-chat--transcription-available-p ()
+  "Non-nil when the server can transcribe audio for the chat's model.
+That's when the model's provider is one of the session's that do."
+  (when-let* ((provider (eca-chat--model-provider (eca-chat--model)))
+              (session (eca-chat--selection-session)))
+    (and (member provider (eca--session-transcription-providers session)) t)))
+
 (defun eca-chat--mcps-summary (session)
   "The summary of MCP servers for SESSION."
   (let* ((running 0) (starting 0) (failed 0)
@@ -2278,9 +2299,21 @@ nothing can be remembered."
     (eca-chat--insert "\n")
     (move-overlay context-area-ov (overlay-start context-area-ov) (1- (overlay-end context-area-ov))))
   (let ((prompt-field-ov (make-overlay (line-beginning-position) (1+ (line-beginning-position)) (current-buffer))))
-    (overlay-put prompt-field-ov 'eca-chat-prompt-field t)
-    (overlay-put prompt-field-ov 'before-string (propertize eca-chat-prompt-prefix 'font-lock-face 'eca-chat-prompt-prefix-face)))
+    (overlay-put prompt-field-ov 'eca-chat-prompt-field t))
+  (eca-chat--refresh-prompt-prefix)
   (eca-chat--protect-non-prompt))
+
+(defun eca-chat--refresh-prompt-prefix ()
+  "Show the prompt's prefix: the dictation button, then `>'.
+The button shows only when the chat can dictate, and the question
+prefix replaces `>' while the prompt answers a question."
+  (when-let* ((ov (eca-chat--prompt-field-ov)))
+    (overlay-put ov 'before-string
+                 (concat (eca-chat--dictation-button)
+                         (propertize (if eca-chat--prompt-answers-question
+                                         eca-chat-prompt-prefix-question
+                                       eca-chat-prompt-prefix)
+                                     'font-lock-face 'eca-chat-prompt-prefix-face)))))
 
 (defun eca-chat--prompt-block-broken-p ()
   "Return non-nil when the prompt block markup is corrupted.
@@ -7126,6 +7159,17 @@ legacy servers while a `chat/open' request is pending."
     (setf (eca--session-chat-default-trust session)
           (eq t (plist-get chat-config :selectTrust)))))
 
+(defun eca-chat--apply-transcription (session transcription)
+  "Store TRANSCRIPTION's providers, those that transcribe, in SESSION.
+Every chat shows or hides its dictation button, as its model can now."
+  (when (plist-member transcription :providers)
+    (setf (eca--session-transcription-providers session)
+          (append (plist-get transcription :providers) nil))
+    (seq-doseq (chat-buffer (eca-vals (eca--session-chats session)))
+      (when (buffer-live-p chat-buffer)
+        (with-current-buffer chat-buffer
+          (eca-chat--refresh-prompt-prefix))))))
+
 (defun eca-chat--apply-per-chat-config (chat-config buffer)
   "Apply the per-chat fields of CHAT-CONFIG to BUFFER's local state.
 Used by `eca-chat-config-updated' to drive a single chat's UI from
@@ -7136,7 +7180,9 @@ a `config/updated' broadcast."
                   (append (plist-get chat-config :variants) nil)))
     (when (plist-member chat-config :selectModel)
       (setq-local eca-chat--selected-model
-                  (plist-get chat-config :selectModel)))
+                  (plist-get chat-config :selectModel))
+      ;; Dictation follows the model's provider.
+      (eca-chat--refresh-prompt-prefix))
     (when (plist-member chat-config :selectAgent)
       (setq-local eca-chat--selected-agent
                   (plist-get chat-config :selectAgent)))
@@ -7173,8 +7219,8 @@ a `config/updated' broadcast."
 (defun eca-chat-config-updated (session chat-config &optional chat-id)
   "Update chat based on CHAT-CONFIG for SESSION and optional CHAT-ID.
 
-Session-level fields (welcomeMessage, models, agents) are always
-applied to the session record.  Variants and per-chat fields
+Session-level fields (welcomeMessage, models, agents, transcription)
+are always applied to the session record.  Variants and per-chat fields
 \(selectModel, selectAgent, selectVariant, selectTrust) are scoped by
 CHAT-ID:
 
@@ -7196,6 +7242,8 @@ CHAT-ID:
       (setf (eca--session-models session)))
     (-some->> (plist-get chat-config :agents)
       (setf (eca--session-chat-agents session)))
+    (-some->> (plist-get chat-config :transcription)
+      (eca-chat--apply-transcription session))
     (unless target-chat-id
       (eca-chat--apply-session-defaults session chat-config)
       (when (plist-member chat-config :variants)
@@ -7221,7 +7269,9 @@ CHAT-ID:
   (setq-local eca-chat--available-variants
               (copy-sequence (eca--session-chat-variants session)))
   (setq-local eca-chat--selected-trust
-              (eca--session-chat-default-trust session)))
+              (eca--session-chat-default-trust session))
+  ;; Dictation follows the model's provider.
+  (eca-chat--refresh-prompt-prefix))
 
 (defun eca-chat-deleted (session params)
   "Handle chat deleted notification for SESSION with PARAMS.
@@ -7571,12 +7621,8 @@ refresh the prompt so this client does not stay stuck in answer mode."
 (defun eca-chat--set-question-prompt-prefix (active)
   "Toggle the prompt prefix for question mode.
 When ACTIVE is non-nil, show the question prefix; otherwise restore normal."
-  (when-let* ((ov (eca-chat--prompt-field-ov)))
-    (overlay-put ov 'before-string
-                 (propertize (if active
-                                 eca-chat-prompt-prefix-question
-                               eca-chat-prompt-prefix)
-                             'font-lock-face 'eca-chat-prompt-prefix-face))))
+  (setq-local eca-chat--prompt-answers-question active)
+  (eca-chat--refresh-prompt-prefix))
 
 (defun eca-chat-open (session)
   "Open or create dedicated eca chat window for SESSION."
@@ -7680,7 +7726,9 @@ When ACTIVE is non-nil, show the question prefix; otherwise restore normal."
             (variant (with-current-buffer target
                        (eca-chat--variant))))
         (eca-chat--with-current-buffer target
-          (setq-local eca-chat--selected-model model))
+          (setq-local eca-chat--selected-model model)
+          ;; Dictation follows the model's provider.
+          (eca-chat--refresh-prompt-prefix))
         (setf (eca--session-chat-default-model session) model)
         (eca-api-notify session
                         :method "chat/selectedModelChanged"
