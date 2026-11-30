@@ -42,13 +42,18 @@ without it."
   :type 'boolean
   :group 'eca)
 
-(defcustom eca-chat-dictation-symbol "🎙"
-  "The dictation button on graphic frames, when the font has it."
+(defcustom eca-chat-dictation-symbol (string #x1F3A4)
+  "The dictation button on graphic frames whose fonts draw it.
+The default, 🎤, shows as an emoji, with the emoji font.  Symbols that
+Unicode shows as text by default, like 🎙, get a text font instead,
+when one has them.  Where no font draws it,
+`eca-chat-dictation-symbol-tty' shows instead."
   :type 'string
   :group 'eca)
 
 (defcustom eca-chat-dictation-symbol-tty "mic"
-  "The dictation button on terminals, or when the font lacks the symbol."
+  "The dictation button on terminals, and where no font draws the symbol.
+That's `eca-chat-dictation-symbol', on graphic frames."
   :type 'string
   :group 'eca)
 
@@ -147,18 +152,50 @@ ends it and `:exit' drops the key's transient map.")
     map)
   "Keymap of the dictation button: press to record, release to transcribe.")
 
-(defun eca-chat--dictation-displayable (symbol fallback)
-  "SYMBOL on graphic frames whose font has it, else FALLBACK."
-  (if (and (display-graphic-p)
-           (not (string-empty-p symbol))
-           (char-displayable-p (string-to-char symbol)))
-      symbol
-    fallback))
+(defun eca-chat--dictation-joins-p (char)
+  "Whether CHAR joins the character before it, needing no glyph of its own.
+Marks and format characters do, like variation selectors and ZWJ."
+  (memq (get-char-code-property char 'general-category) '(Mn Me Cf)))
 
-(defun eca-chat--dictation-symbol ()
-  "The idle dictation button's text."
-  (eca-chat--dictation-displayable eca-chat-dictation-symbol
-                                   eca-chat-dictation-symbol-tty))
+(defun eca-chat--dictation-font-draws-p (font string)
+  "Whether FONT, a font object, has a real glyph for each char of STRING.
+Not .notdef, glyph 0, nor one without width; nor are the boxes of a
+font like LastResort, which macOS draws the characters no font has
+with.  Characters joining the one before them need none."
+  (and (not (string-match-p "last ?resort"
+                            (downcase (format "%s" (font-get font :family)))))
+       (let ((glyphs (ignore-errors
+                       (font-get-glyphs font 0 (length string) string))))
+         (and (vectorp glyphs)
+              (seq-every-p
+               (lambda (index)
+                 (or (eca-chat--dictation-joins-p (aref string index))
+                     ;; [FROM TO CHAR CODE WIDTH ...], or nil.
+                     (when-let* ((glyph (aref glyphs index)))
+                       (and (> (aref glyph 3) 0) (> (aref glyph 4) 0)))))
+               (number-sequence 0 (1- (length string))))))))
+
+(defun eca-chat--dictation-draws-p (string)
+  "Whether the selected frame draws STRING, in its faces, with real glyphs.
+Each character but ASCII ones, which always are, needs one of the font
+Emacs picks for it, see `eca-chat--dictation-font-draws-p'."
+  (seq-every-p
+   (lambda (index)
+     (let ((char (aref string index)))
+       (or (< char 128)
+           (eca-chat--dictation-joins-p char)
+           (when-let* ((font (ignore-errors (font-at index nil string))))
+             (eca-chat--dictation-font-draws-p font (string char))))))
+   (number-sequence 0 (1- (length string)))))
+
+(defun eca-chat--dictation-displayable (symbol fallback face)
+  "SYMBOL in FACE where the selected frame draws it, else FALLBACK."
+  (let ((text (propertize symbol 'face face)))
+    (if (and (display-graphic-p)
+             (not (string-empty-p symbol))
+             (eca-chat--dictation-draws-p text))
+        text
+      (propertize fallback 'face face))))
 
 (defun eca-chat--dictation-elapsed ()
   "How long the dictation has been recording, as M:SS."
@@ -180,13 +217,12 @@ which shows it as it is now."
                  (eca-chat--transcription-available-p)))
     (concat
      (propertize (pcase eca-chat--dictation-state
-                   ('recording (concat "● " (eca-chat--dictation-elapsed)))
-                   ('transcribing (eca-chat--dictation-displayable "⏳" "..."))
-                   (_ (eca-chat--dictation-symbol)))
-                 'face (pcase eca-chat--dictation-state
-                         ('recording 'eca-chat-dictation-recording-face)
-                         ('transcribing 'shadow)
-                         (_ 'eca-chat-dictation-face))
+                   ('recording (propertize (concat "● " (eca-chat--dictation-elapsed))
+                                           'face 'eca-chat-dictation-recording-face))
+                   ('transcribing (eca-chat--dictation-displayable "⏳" "..." 'shadow))
+                   (_ (eca-chat--dictation-displayable eca-chat-dictation-symbol
+                                                       eca-chat-dictation-symbol-tty
+                                                       'eca-chat-dictation-face)))
                  'mouse-face 'highlight
                  'pointer 'hand
                  'keymap eca-chat-dictation-button-map

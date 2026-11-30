@@ -214,7 +214,7 @@ Chat
 - `eca-chat-image-show-thumbnails`: Whether image mentions show inline as thumbnails right away (default `t`). When `nil` they show as text until `RET` toggles their thumbnail.
 - `eca-chat-image-thumbnail-size`: Max width and height in pixels of image mention thumbnails (default `200`).
 - `eca-chat-dictation-enabled`: Whether chats show the dictation button, before the prompt's `>`, when their model transcribes (default `t`). `eca-chat-dictate` works without it.
-- `eca-chat-dictation-symbol` / `eca-chat-dictation-symbol-tty`: The dictation button on graphic frames, when the font has it (default `🎙`), and on terminals (default `mic`). Shown with `eca-chat-dictation-face`, and `eca-chat-dictation-recording-face` while recording.
+- `eca-chat-dictation-symbol` / `eca-chat-dictation-symbol-tty`: The dictation button on graphic frames whose fonts draw it (default `🎤`), and on terminals or where no font has a real glyph for it (default `mic`). `🎤` shows as an emoji, with your emoji font, like Apple Color Emoji or Noto Color Emoji. Symbols that Unicode shows as text by default, like `🎙`, get a text font instead, when one has them, and on macOS never Apple Color Emoji. Shown with `eca-chat-dictation-face`, and `eca-chat-dictation-recording-face` while recording.
 - `eca-chat-dictation-language`: The language you dictate in, an ISO-639-1 code like `"en"`; `nil` (default) uses the server's `transcription.language`, else the provider detects it.
 - `eca-chat-dictation-max-seconds`: The longest dictation, transcribed once it's reached (default `300`).
 - `eca-chat-dictation-hold-delay`: Seconds within which a held key or button counts as held, not tapped (default `0.7`). It must exceed your system's delay before keys repeat, as Emacs sees no key releases, only the key repeating.
@@ -329,7 +329,7 @@ Enable `eca-completion-mode` and call `eca-complete`.
 
 ### Voice dictation
 
-Speak your prompt instead of typing it. When the chat's model can transcribe audio (an OpenAI model with a ChatGPT login or an API key, or a Claude model with a Claude Max login), a `🎙` button shows before the prompt's `>`:
+Speak your prompt instead of typing it. When the chat's model can transcribe audio (an OpenAI model with a ChatGPT login or an API key, or a Claude model with a Claude Max login), a `🎤` button shows before the prompt's `>`:
 
 - Click it to record and click again to transcribe, or hold it down while you talk and release it.
 - Or press <kbd>C-c</kbd> <kbd>C-SPC</kbd> (`eca-chat-dictate`): tap it to record and again to transcribe, or hold it while you talk. Emacs sees no key releases, only the key repeating while held, so a hold is told from a tap by `eca-chat-dictation-hold-delay`.

@@ -70,6 +70,29 @@ The session its `eca-session' gives says openai transcribes."
   (set-window-buffer (selected-window) buffer)
   (list type (list (selected-window) 1 '(0 . 0) 0)))
 
+(defun eca-chat-dictation-test--fonts (fonts)
+  "Fake a graphic frame whose fonts are FONTS.
+Each of FONTS is (FAMILY CHARS CODE WIDTH): it says it has the CHARS,
+a string, with glyphs CODE, WIDTH wide, or none when CODE is nil.
+Emacs draws a character with the first of FONTS having it."
+  (spy-on 'display-graphic-p :and-return-value t)
+  (spy-on 'font-at :and-call-fake
+          (lambda (index &optional _window string)
+            (let ((char (aref string index)))
+              (when-let* ((font (seq-find (lambda (font) (seq-contains-p (nth 1 font) char))
+                                          fonts)))
+                (font-spec :family (car font))))))
+  (spy-on 'font-get-glyphs :and-call-fake
+          (lambda (font from to string)
+            (pcase-let ((`(,_ ,chars ,code ,width)
+                         (assoc (format "%s" (font-get font :family)) fonts)))
+              (vconcat
+               (mapcar (lambda (index)
+                         (let ((char (aref string index)))
+                           (when (and code (seq-contains-p chars char))
+                             (vector index index char code width 0 width 14 4 nil))))
+                       (number-sequence from (1- to))))))))
+
 (describe "eca chat dictation"
   (let (buffer wav session)
     (before-each
@@ -134,16 +157,39 @@ The session its `eca-session' gives says openai transcribes."
             (eca-chat--refresh-prompt-prefix)))
         (expect (eca-chat-dictation-test--button buffer) :to-be nil))
 
-      (it "shows its symbol on graphic frames whose font has it"
-        (spy-on 'display-graphic-p :and-return-value t)
-        (spy-on 'char-displayable-p :and-return-value t)
+      (it "shows its symbol, the microphone emoji, on graphic frames whose fonts draw it"
+        (eca-chat-dictation-test--fonts '(("Menlo" "●" 7 9)
+                                          ("Apple Color Emoji" "\N{MICROPHONE}⏳" 7 20)))
         (with-current-buffer buffer
           (eca-chat--refresh-prompt-prefix))
-        (expect (eca-chat-dictation-test--button buffer) :to-equal "🎙")
-        (spy-on 'char-displayable-p :and-return-value nil)
-        (with-current-buffer buffer
-          (eca-chat--refresh-prompt-prefix))
-        (expect (eca-chat-dictation-test--button buffer) :to-equal "mic"))
+        (let ((button (eca-chat-dictation-test--button buffer)))
+          (expect button :to-equal "\N{MICROPHONE}")
+          (expect (get-text-property 0 'face button) :to-be 'eca-chat-dictation-face)
+          (expect (get-text-property 0 'keymap button) :to-be eca-chat-dictation-button-map))
+        ;; A variation selector joins the symbol: no font needs a glyph for it.
+        (let ((eca-chat-dictation-symbol "\N{MICROPHONE}\N{VARIATION SELECTOR-16}"))
+          (with-current-buffer buffer
+            (eca-chat--refresh-prompt-prefix))
+          (expect (eca-chat-dictation-test--button buffer) :to-equal eca-chat-dictation-symbol)))
+
+      (it "shows `eca-chat-dictation-symbol-tty' when no font really draws its symbol"
+        (dolist (fonts '(nil                                       ; no font has it
+                         (("Menlo" "\N{MICROPHONE}" nil 9))        ; it has no glyph
+                         (("Menlo" "\N{MICROPHONE}" 0 9))          ; .notdef
+                         (("Menlo" "\N{MICROPHONE}" 7 0))          ; no width
+                         ((".LastResort" "\N{MICROPHONE}" 7 16))   ; macOS's boxes
+                         (("Last Resort High-Efficiency" "\N{MICROPHONE}" 7 16))))
+          (eca-chat-dictation-test--fonts fonts)
+          (with-current-buffer buffer
+            (eca-chat--refresh-prompt-prefix))
+          (let ((button (eca-chat-dictation-test--button buffer)))
+            (expect button :to-equal "mic")
+            (expect (get-text-property 0 'face button) :to-be 'eca-chat-dictation-face)))
+        ;; ASCII needs no font check.
+        (let ((eca-chat-dictation-symbol "REC"))
+          (with-current-buffer buffer
+            (eca-chat--refresh-prompt-prefix))
+          (expect (eca-chat-dictation-test--button buffer) :to-equal "REC")))
 
       (it "is pressed and released through its keymap, the > isn't"
         (with-current-buffer buffer
@@ -173,11 +219,16 @@ The session its `eca-session' gives says openai transcribes."
           (setq-local eca-chat--dictation-state 'transcribing)
           (eca-chat--refresh-prompt-prefix))
         (expect (eca-chat-dictation-test--button buffer) :to-equal "...")
-        (spy-on 'display-graphic-p :and-return-value t)
-        (spy-on 'char-displayable-p :and-return-value t)
+        (eca-chat-dictation-test--fonts '(("Noto Color Emoji" "⏳" 394 19)))
         (with-current-buffer buffer
           (eca-chat--refresh-prompt-prefix))
-        (expect (eca-chat-dictation-test--button buffer) :to-equal "⏳")))
+        (let ((button (eca-chat-dictation-test--button buffer)))
+          (expect button :to-equal "⏳")
+          (expect (get-text-property 0 'face button) :to-be 'shadow))
+        (eca-chat-dictation-test--fonts nil)
+        (with-current-buffer buffer
+          (eca-chat--refresh-prompt-prefix))
+        (expect (eca-chat-dictation-test--button buffer) :to-equal "...")))
 
     (describe "dictating"
       (it "records, then transcribes the recording into the prompt, unsent"
