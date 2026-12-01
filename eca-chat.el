@@ -1059,6 +1059,11 @@ A dimmer yellow for loading/approval tabs that
 are not currently selected."
   :group 'eca)
 
+(defface eca-chat-tab-unread-face
+  '((t :inherit success :weight bold))
+  "Face for chat tabs with a finished response not yet seen."
+  :group 'eca)
+
 (defface eca-chat-flag-face
   '((t :inherit font-lock-number-face))
   "Face for flag markers in chat."
@@ -1178,6 +1183,8 @@ Nil when no batch is being accepted.")
 (defvar-local eca-chat--last-response-copy-kind nil
   "Kind of latest top-level assistant content for copy scoping.")
 (defvar-local eca-chat--chat-loading nil)
+(defvar-local eca-chat--unread nil
+  "Non-nil when the last prompt finished while this buffer was not visible.")
 (defvar-local eca-chat--session-cost nil)
 (defvar-local eca-chat--quota nil)
 (defvar-local eca-chat--message-cost nil)
@@ -2377,6 +2384,7 @@ Recovery path for a corrupted prompt block (see #305)."
     (setq-local eca-chat--modeline-timer nil))
   (setq-local eca-chat--chat-loading nil)
   (setq-local eca-chat--turn-usage-told nil)
+  (eca-chat--clear-unread)
   (setq-local eca-chat--steered-prompt nil)
   (setq-local eca-chat--queued-prompt nil)
   (setq-local eca-chat--welcome-shown nil)
@@ -2558,7 +2566,10 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
        (when eca-chat--prompt-start-time
          (setq-local eca-chat--turn-duration-secs
                      (floor (float-time (time-subtract (current-time) eca-chat--prompt-start-time))))
-         (setq-local eca-chat--prompt-start-time nil))
+         (setq-local eca-chat--prompt-start-time nil)
+         ;; A window in an invisible or iconified frame is not seen.
+         (setq-local eca-chat--unread
+                     (not (get-buffer-window (current-buffer) 'visible))))
        (when eca-chat--modeline-timer
          (cancel-timer eca-chat--modeline-timer)
          (setq-local eca-chat--modeline-timer nil))
@@ -3931,6 +3942,32 @@ aggregated session status so integrations can refresh."
   (when session
     (run-hook-with-args 'eca-chat-session-status-changed-functions session)))
 
+(defun eca-chat-unread-p (buffer)
+  "Return non-nil when BUFFER has a finished response not yet seen."
+  (and (buffer-live-p buffer)
+       (buffer-local-value 'eca-chat--unread buffer)))
+
+(defun eca-chat--clear-unread (&optional session)
+  "Clear the unread flag of the current chat buffer, notifying SESSION.
+When SESSION is nil, resolve it from the buffer.  No-op when the
+buffer is not unread."
+  (when eca-chat--unread
+    (let ((session (or session (ignore-errors (eca-session)))))
+      (setq-local eca-chat--unread nil)
+      (eca-chat--invalidate-tab-line-cache session)
+      (eca-chat--force-tab-line-update)
+      (eca-chat--notify-status-changed session))))
+
+(defun eca-chat--clear-unread-when-visible (window)
+  "Clear unread state for the chat displayed in visible WINDOW.
+Called by `pre-redisplay-functions', including after frame restoration.
+WINDOW need not be selected or scrolled to the end of the response."
+  (when (window-live-p window)
+    (with-current-buffer (window-buffer window)
+      (when (and eca-chat--unread
+                 (eq t (frame-visible-p (window-frame window))))
+        (eca-chat--clear-unread)))))
+
 (defun eca-chat--maybe-notify-status-changed (session content)
   "Notify a status change for SESSION when CONTENT can alter attention.
 Tool-call lifecycle events add or clear a pending approval, and
@@ -4036,11 +4073,17 @@ Returns \"🚧 \" for pending approvals, \"⏳ \" for loading, or \"\" otherwise
 
 (defun eca-chat--tab-line-tab-name (buffer)
   "Return a formatted tab label for chat BUFFER.
-Shows 🚧 prefix for pending approvals."
+Shows a ● marker for unread responses and a 🚧 prefix for pending
+approvals."
   (with-current-buffer buffer
     (let* ((title (eca-chat-title))
-           (pending (eca-chat--has-pending-approvals-p)))
-      (concat " " (when pending "🚧 ") title " "))))
+           (pending (eca-chat--has-pending-approvals-p))
+           (unread (eca-chat-unread-p buffer)))
+      (concat " "
+              (when unread
+                (propertize "● " 'face 'eca-chat-tab-unread-face))
+              (when pending "🚧 ")
+              title " "))))
 
 (defun eca-chat--tab-line-active-p (buffer)
   "Return non-nil if BUFFER needs active tab styling."
@@ -4066,23 +4109,27 @@ Shows 🚧 prefix for pending approvals."
                eca-chat--tab-line-cache-by-session)))
 
 (defun eca-chat--tab-line-face (tab _tabs face _selected-p _buffer)
-  "Return FACE for TAB styled by selection and activity.
-Uses `eca-tab-inactive-face' for non-selected idle
-tabs, `eca-chat-tab-active-face' for selected active
-tabs, and `eca-chat-tab-inactive-active-face' for
-non-selected active (loading/approval) tabs."
+  "Return FACE for TAB styled by selection, activity, and unread state.
+Uses `eca-tab-inactive-face' for non-selected idle tabs,
+`eca-chat-tab-active-face' for selected active tabs,
+`eca-chat-tab-inactive-active-face' for non-selected active tabs,
+and `eca-chat-tab-unread-face' for tabs with an unseen finished response.
+Active tabs are loading or awaiting approval and take precedence."
   (let* ((buf (cdr (assq 'buffer tab)))
          (selectedp (cdr (assq 'selected tab)))
          (cached-active (assq 'active tab))
          (activep (if cached-active
                       (cdr cached-active)
                     (and buf (buffer-live-p buf)
-                         (eca-chat--tab-line-active-p buf)))))
+                         (eca-chat--tab-line-active-p buf))))
+         (unreadp (and buf (eca-chat-unread-p buf))))
     (cond
      ((and activep (not selectedp))
       `(:inherit (eca-chat-tab-inactive-active-face ,face)))
      (activep
       `(:inherit (eca-chat-tab-active-face ,face)))
+     (unreadp
+      `(:inherit (eca-chat-tab-unread-face ,face)))
      ((not selectedp)
       `(:inherit (eca-tab-inactive-face ,face)))
      (t face))))
@@ -4167,6 +4214,7 @@ chat.  E is the mouse event."
 (defun eca-chat--sync-last-buffer ()
   "Update session last-chat-buffer to track the current chat buffer."
   (when-let* ((session (ignore-errors (eca-session))))
+    (eca-chat--clear-unread session)
     (unless (eq (eca--session-last-chat-buffer session) (current-buffer))
       (setf (eca--session-last-chat-buffer session) (current-buffer)))))
 
@@ -4527,6 +4575,8 @@ select the resulting window."
   (if-let* ((window (get-buffer-window buffer)))
       (select-window window)
     (eca-chat--display-buffer buffer))
+  (with-current-buffer buffer
+    (eca-chat--clear-unread session))
   (setf (eca--session-last-chat-buffer session) buffer)
   buffer)
 
@@ -5548,6 +5598,10 @@ CHILD, NAME, DOCSTRING and BODY are passed down."
   ;; Re-evaluate table action bars when window is resized.
   (add-hook 'window-size-change-functions
             #'eca-chat--on-window-size-change)
+
+  ;; Cover display-buffer and restored frames without requiring focus.
+  (add-hook 'pre-redisplay-functions
+            #'eca-chat--clear-unread-when-visible nil t)
 
   (goto-char (point-max)))
 
@@ -7652,6 +7706,7 @@ When ACTIVE is non-nil, show the question prefix; otherwise restore normal."
     (if (window-live-p (get-buffer-window (buffer-name)))
         (eca-chat--select-window)
       (eca-chat--pop-window))
+    (eca-chat--clear-unread session)
     (unless (eca--session-last-chat-buffer session)
       (setf (eca--session-last-chat-buffer session) (current-buffer))))
   (eca-chat--track-cursor))

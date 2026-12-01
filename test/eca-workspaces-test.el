@@ -19,13 +19,13 @@
 
 (cl-defun eca-workspaces-test--make-chat (&key title loading cost approval
                                                question model variant
-                                               duration-secs)
+                                               duration-secs unread)
   "Create a fake chat buffer with the given buffer-local state.
 TITLE, LOADING and COST set the chat's title, loading flag and session
 cost.  Non-nil APPROVAL adds a tool call pending approval and non-nil
 QUESTION a pending question.  MODEL (\"test-model\" by default),
 VARIANT and DURATION-SECS set the selected model and variant and the
-turn duration."
+turn duration.  UNREAD marks a finished response as not yet seen."
   (let ((buffer (generate-new-buffer " *test-eca-chat*")))
     (push buffer eca-workspaces-test--buffers)
     (with-current-buffer buffer
@@ -33,6 +33,7 @@ turn duration."
                                        (cl-incf eca-workspaces-test--next-id)))
       (setq-local eca-chat--title title)
       (setq-local eca-chat--chat-loading loading)
+      (setq-local eca-chat--unread unread)
       (setq-local eca-chat--session-cost cost)
       (setq-local eca-chat--selected-model (or model "test-model"))
       (setq-local eca-chat--selected-agent "code")
@@ -201,6 +202,106 @@ CHATS is a list of chat buffers ordered oldest-first."
       (expect content :to-match "🚧 *Approval")
       (expect content :to-match "❓ *Question")))
 
+  (it "renders an idle unread marker and styles the hint and count"
+    (eca-workspaces-test--make-session
+     1 "/tmp/proj"
+     (list (eca-workspaces-test--make-chat :title "Unseen" :unread t)))
+    (with-current-buffer (eca-workspaces-test--render)
+      (expect (buffer-string) :to-match "● *Unseen")
+      (eca-workspaces-test--goto "unread response")
+      (expect (get-text-property (point) 'face)
+              :to-be 'eca-workspaces-unread-face)
+      (eca-workspaces-test--goto "1 unread")
+      (expect (get-text-property (point) 'face)
+              :to-be 'eca-workspaces-unread-face)
+      (eca-workspaces-test--goto "1 chat")
+      (expect (get-text-property (point) 'face)
+              :to-be 'eca-workspaces-tree-chat-details-face)))
+
+  (it "counts unread chats separately for each workspace"
+    (eca-workspaces-test--make-session
+     1 "/tmp/alpha"
+     (list (eca-workspaces-test--make-chat :title "A" :unread t)
+           (eca-workspaces-test--make-chat :title "B" :unread t)
+           (eca-workspaces-test--make-chat :title "Read")))
+    (eca-workspaces-test--make-session
+     2 "/tmp/beta"
+     (list (eca-workspaces-test--make-chat :title "C" :unread t)))
+    (let ((content (eca-workspaces-test--content)))
+      (expect content :to-match "alpha[^\n]*3 chats · 2 unread")
+      (expect content :to-match "beta[^\n]*1 chat · 1 unread")))
+
+  (it "omits unread markers and counts for read and empty workspaces"
+    (eca-workspaces-test--make-session 1 "/tmp/empty" nil)
+    (eca-workspaces-test--make-session
+     2 "/tmp/read"
+     (list (eca-workspaces-test--make-chat :title "Seen")))
+    (let ((content (eca-workspaces-test--content)))
+      (expect content :to-match "empty[^\n]*0 chats")
+      (expect content :to-match "read[^\n]*1 chat")
+      (expect content :not :to-match "unread")
+      (expect content :not :to-match "●")))
+
+  (it "removes the marker, hint and count when unread state is cleared"
+    (let ((chat (eca-workspaces-test--make-chat :title "Seen" :unread t)))
+      (eca-workspaces-test--make-session 1 "/tmp/proj" (list chat))
+      (let ((content (eca-workspaces-test--content)))
+        (expect content :to-match "● *Seen")
+        (expect content :to-match "unread response")
+        (expect content :to-match "1 unread"))
+      ;; Exercise rendering after clearing; chat lifecycle tests own the trigger.
+      (with-current-buffer chat
+        (setq-local eca-chat--unread nil))
+      (let ((content (eca-workspaces-test--content)))
+        (expect content :to-match "Seen")
+        (expect content :to-match "1 chat")
+        (expect content :not :to-match "●")
+        (expect content :not :to-match "unread"))))
+
+  (it "keeps approval, question and running indicators ahead of unread"
+    (eca-workspaces-test--make-session
+     1 "/tmp/proj"
+     (list (eca-workspaces-test--make-chat
+            :title "Approval" :approval t :unread t)
+           (eca-workspaces-test--make-chat
+            :title "Question" :question t :unread t)
+           (eca-workspaces-test--make-chat
+            :title "Running" :loading t :unread t)))
+    (with-current-buffer (eca-workspaces-test--render)
+      (let ((content (buffer-string)))
+        (expect content :to-match "🚧 *Approval[^\n]*approval pending")
+        (expect content :to-match "❓ *Question[^\n]*waiting your answer")
+        (expect content :to-match "⏳ *Running")
+        (expect content :to-match "3 unread")
+        (expect content :not :to-match "●")
+        (expect content :not :to-match "unread response"))
+      (eca-workspaces-test--goto "approval pending")
+      (expect (memq 'warning (get-text-property (point) 'face))
+              :to-be-truthy)
+      (expect (memq 'eca-chat-approval-modeline-face
+                    (get-text-property (point) 'face))
+              :to-be-truthy)
+      (eca-workspaces-test--goto "waiting your answer")
+      (expect (get-text-property (point) 'face)
+              :to-be 'eca-chat-question-face)
+      (eca-workspaces-test--goto "Running")
+      (expect (get-text-property (point) 'face)
+              :to-be 'eca-workspaces-tree-chat-loading-face)))
+
+  (it "excludes killed unread chats from workspace counts"
+    (let ((dead (eca-workspaces-test--make-chat :title "Dead" :unread t))
+          (live (eca-workspaces-test--make-chat :title "Live" :unread t)))
+      (eca-workspaces-test--make-session 1 "/tmp/proj" (list dead live))
+      (kill-buffer dead)
+      (let ((content (eca-workspaces-test--content)))
+        (expect content :to-match "1 chat · 1 unread")
+        (expect content :not :to-match "Dead"))
+      (kill-buffer live)
+      (let ((content (eca-workspaces-test--content)))
+        (expect content :to-match "0 chats")
+        (expect content :not :to-match "unread")
+        (expect content :not :to-match "●"))))
+
   (it "renders attention hints"
     (eca-workspaces-test--make-session
      1 "/tmp/proj"
@@ -287,6 +388,27 @@ CHATS is a list of chat buffers ordered oldest-first."
       (eca-workspaces-test--goto "proj")
       (eca-workspaces-toggle-line)
       (expect (buffer-string) :to-match "Chat A")))
+
+  (it "keeps the unread count visible and current while folded"
+    (let ((chat (eca-workspaces-test--make-chat :title "Unseen" :unread t)))
+      (eca-workspaces-test--make-session 1 "/tmp/proj" (list chat))
+      (with-current-buffer (eca-workspaces-test--render)
+        (eca-workspaces-test--goto "proj")
+        (eca-workspaces-toggle-line)
+        (eca-workspaces--render)
+        (expect (buffer-string) :to-match "▶")
+        (expect (buffer-string) :to-match "1 chat · 1 unread")
+        (expect (buffer-string) :not :to-match "Unseen")
+        (eca-workspaces-test--goto "1 unread")
+        (expect (get-text-property (point) 'face)
+                :to-be 'eca-workspaces-unread-face)
+        (with-current-buffer chat
+          (setq-local eca-chat--unread nil))
+        (eca-workspaces--render)
+        (expect (buffer-string) :to-match "▶")
+        (expect (buffer-string) :to-match "1 chat")
+        (expect (buffer-string) :not :to-match "unread")
+        (expect (buffer-string) :not :to-match "Unseen"))))
 
   (it "does nothing on a chat line"
     (eca-workspaces-test--make-session
