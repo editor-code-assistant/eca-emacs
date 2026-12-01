@@ -38,6 +38,11 @@
   "Face for chat details in entries in eca-workspaces buffer."
   :group 'eca)
 
+(defface eca-workspaces-unread-face
+  '((t :inherit success))
+  "Face for chats with a finished response not yet seen."
+  :group 'eca)
+
 (defcustom eca-workspaces-chat-segments
   '((status . 3)
     (title . 36)
@@ -94,12 +99,14 @@ whitespace."
     ('running "⏳")
     (_ "")))
 
-(defun eca-workspaces--chat-hint (status)
-  "Return the attention hint string for STATUS, or nil."
+(defun eca-workspaces--chat-hint (status chat-buffer)
+  "Return the attention hint string for STATUS of CHAT-BUFFER, or nil."
   (pcase status
     ('waiting-approval (propertize "approval pending" 'face 'warning))
     ('waiting-answer (propertize "waiting your answer"
-                                 'face 'eca-chat-question-face))))
+                                 'face 'eca-chat-question-face))
+    ('idle (when (eca-chat-unread-p chat-buffer)
+             (propertize "unread response" 'face 'eca-workspaces-unread-face)))))
 
 (defun eca-workspaces--chat-model-str ()
   "Return the model[variant] · agent string for the current chat."
@@ -114,7 +121,9 @@ whitespace."
   "Return the string of SEGMENT for CHAT-BUFFER with STATUS."
   (with-current-buffer chat-buffer
     (pcase segment
-      ('status (eca-workspaces--chat-status-glyph status))
+      ('status (if (and (eq status 'idle) (eca-chat-unread-p chat-buffer))
+                   "●"
+                 (eca-workspaces--chat-status-glyph status)))
       ('title
        (eca-buttonize-link
         nil
@@ -136,7 +145,7 @@ whitespace."
       ('model
        (propertize (eca-workspaces--chat-model-str)
                    'face 'eca-workspaces-tree-chat-details-face))
-      ('hint (or (eca-workspaces--chat-hint status) ""))
+      ('hint (or (eca-workspaces--chat-hint status chat-buffer) ""))
       (_ (if (functionp segment)
              (or (funcall segment chat-buffer) "")
            "")))))
@@ -198,13 +207,18 @@ whitespace."
                                        ", "))
                               'face 'eca-workspaces-tree-chat-details-face))
                  (lambda () (eca-workspaces--toggle-session session-id))))
-         (summary (propertize
-                   (concat
-                    (format "%d chat%s" chats-count
-                            (if (= 1 chats-count) "" "s"))
-                    (when-let* ((cost (eca-workspaces--session-cost session)))
-                      (format " · $%.2f session" cost)))
-                   'face 'eca-workspaces-tree-chat-details-face))
+         (unread-count (-count #'eca-chat-unread-p (eca-chat-buffers session)))
+         (summary (concat
+                   (propertize
+                    (concat
+                     (format "%d chat%s" chats-count
+                             (if (= 1 chats-count) "" "s"))
+                     (when-let* ((cost (eca-workspaces--session-cost session)))
+                       (format " · $%.2f session" cost)))
+                    'face 'eca-workspaces-tree-chat-details-face)
+                   (when (> unread-count 0)
+                     (propertize (format " · %d unread" unread-count)
+                                 'face 'eca-workspaces-unread-face))))
          (line (concat (eca-workspaces--cell
                         label eca-workspaces-workspace-width t)
                        summary)))

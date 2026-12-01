@@ -54,6 +54,23 @@ M-x package-install eca
 
 ## Usage
 
+### Unread responses
+
+When a response finishes while its chat is not displayed in a visible frame,
+the chat tab shows `●`. The `eca-workspaces` dashboard shows an unread count
+for each workspace, even when folded, and `●` with an "unread response" hint
+for idle unread chats. Pending approvals, questions and running prompts keep
+their usual dashboard indicators instead.
+
+Displaying the chat in any visible frame clears its unread marker; the chat
+does not need focus, and you do not need to scroll to the end. Unread state
+belongs to the open chat buffer and is not saved across closing or restarting
+chats.
+
+Customize `eca-chat-tab-unread-face` for unread tabs (inherits `success`, in
+bold) and `eca-workspaces-unread-face` for dashboard unread hints and counts
+(inherits `success`).
+
 ### Commands
 
 Server / process
