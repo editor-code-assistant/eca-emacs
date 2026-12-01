@@ -97,6 +97,15 @@ Each function is called with SESSION and CHAT-ID after the chat is
 removed from the session registry and its buffer killed, when it
 was known; the hook runs even for chat ids unknown to the client.")
 
+(defvar eca-chat-response-seen-functions nil
+  "Abnormal hook telling whether a finished response shows elsewhere.
+When a turn finishes while no window of a visible frame displays its
+chat, the functions are called in the chat buffer with the SESSION,
+until one returns non-nil: the response is then seen where it shows,
+so the chat is not marked unread.  Errors are demoted and count as
+nil.  Used by integrations such as `eca-chat-inline', whose overlays
+show the answers of chats whose buffer stays hidden.")
+
 (defcustom eca-chat-window-side 'right
   "Where the ECA chat window should appear.
 Can be `'left', `'right', `'top', `'bottom', or nil.  When nil, a chat
@@ -2567,9 +2576,8 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
          (setq-local eca-chat--turn-duration-secs
                      (floor (float-time (time-subtract (current-time) eca-chat--prompt-start-time))))
          (setq-local eca-chat--prompt-start-time nil)
-         ;; A window in an invisible or iconified frame is not seen.
          (setq-local eca-chat--unread
-                     (not (get-buffer-window (current-buffer) 'visible))))
+                     (not (eca-chat--response-seen-p session))))
        (when eca-chat--modeline-timer
          (cancel-timer eca-chat--modeline-timer)
          (setq-local eca-chat--modeline-timer nil))
@@ -3946,6 +3954,21 @@ aggregated session status so integrations can refresh."
   "Return non-nil when BUFFER has a finished response not yet seen."
   (and (buffer-live-p buffer)
        (buffer-local-value 'eca-chat--unread buffer)))
+
+(defun eca-chat-session-unread-count (session)
+  "Return how many live chats of SESSION have an unread response."
+  (-count #'eca-chat-unread-p (eca-vals (eca--session-chats session))))
+
+(defun eca-chat--response-seen-p (session)
+  "Return non-nil when the finished response of the current chat is seen.
+It is when a window of a visible frame displays the chat, a window of
+an invisible or iconified frame not counting, or when a function of
+`eca-chat-response-seen-functions', called with SESSION, tells it
+shows elsewhere."
+  (or (get-buffer-window (current-buffer) 'visible)
+      (with-demoted-errors "eca-chat-response-seen-functions: %S"
+        (run-hook-with-args-until-success
+         'eca-chat-response-seen-functions session))))
 
 (defun eca-chat--clear-unread (&optional session)
   "Clear the unread flag of the current chat buffer, notifying SESSION.

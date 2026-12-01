@@ -5,12 +5,23 @@
 ;; overlay and cleanup.
 ;;; Code:
 (require 'buttercup)
+(require 'cl-lib)
 (require 'eca-chat-inline)
 
 (defun eca-chat-inline-test--content (session chat-id role content)
   "Route CONTENT with ROLE for CHAT-ID of SESSION into overlays."
   (eca-chat-inline--content-received
    session (list :chatId chat-id :role role :content content)))
+
+(defun eca-chat-inline-test--finish-turn (session chat-buffer)
+  "Run a whole turn of CHAT-BUFFER in SESSION, as the server drives it."
+  (with-current-buffer chat-buffer
+    (eca-chat--set-chat-loading session t)
+    (eca-chat--set-chat-loading session nil)))
+
+(defun eca-chat-inline-test--redisplay (window)
+  "Run the pre-redisplay hooks for WINDOW as redisplay does."
+  (funcall pre-redisplay-function (list window)))
 
 (describe "eca-chat-inline"
   (let (chat-buffer source-buffer session)
@@ -637,6 +648,118 @@
                   (execute-kbd-macro "q")
                   (expect (overlay-buffer ov) :to-be nil)))
             (set-window-buffer (selected-window) prev)))))
+
+    (describe "unread responses"
+      (let (ov away-buffer)
+        (before-each
+          (with-current-buffer source-buffer
+            (setq ov (eca-chat-inline--setup-overlay
+                      session (line-beginning-position) (line-end-position)))
+            (eca-chat-inline--bind-overlay ov "chat-1"))
+          (setq away-buffer (generate-new-buffer " *eca-inline-test-away*"))
+          ;; No prompt area is needed to exercise the loading state machine.
+          (spy-on 'eca-chat--refresh-transient-area))
+
+        (after-each
+          (setq eca-chat-inline--overlays-hidden nil)
+          (kill-buffer away-buffer))
+
+        (it "registers its seen function and a local redisplay hook"
+          (expect (memq #'eca-chat-inline--response-seen-p
+                        eca-chat-response-seen-functions)
+                  :to-be-truthy)
+          (with-current-buffer source-buffer
+            (expect (local-variable-p 'pre-redisplay-functions)
+                    :to-be-truthy)
+            (expect (memq #'eca-chat-inline--clear-unread-when-visible
+                          pre-redisplay-functions)
+                    :to-be-truthy))
+          (expect (memq #'eca-chat-inline--clear-unread-when-visible
+                        (default-value 'pre-redisplay-functions))
+                  :to-be nil))
+
+        (it "does not mark the chat unread when its overlay shows the answer"
+          (save-window-excursion
+            (set-window-buffer (selected-window) source-buffer)
+            (eca-chat-inline-test--finish-turn session chat-buffer)
+            (expect (eca-chat-unread-p chat-buffer) :to-be nil)))
+
+        (it "marks the chat unread when its overlay's buffer is out of view"
+          (save-window-excursion
+            (set-window-buffer (selected-window) away-buffer)
+            (eca-chat-inline-test--finish-turn session chat-buffer)
+            (expect (eca-chat-unread-p chat-buffer) :to-be-truthy)))
+
+        (it "marks the chat unread when the overlays are hidden"
+          (save-window-excursion
+            (set-window-buffer (selected-window) source-buffer)
+            (eca-chat-inline--set-overlays-hidden t)
+            (eca-chat-inline-test--finish-turn session chat-buffer)
+            (expect (eca-chat-unread-p chat-buffer) :to-be-truthy)))
+
+        (it "marks the chat unread once its overlay was dismissed"
+          (save-window-excursion
+            (set-window-buffer (selected-window) source-buffer)
+            (with-current-buffer source-buffer
+              (goto-char (overlay-start ov))
+              (eca-chat-inline-dismiss))
+            (eca-chat-inline-test--finish-turn session chat-buffer)
+            (expect (eca-chat-unread-p chat-buffer) :to-be-truthy)))
+
+        (it "ignores the overlay of another session's chat with the same id"
+          (save-window-excursion
+            (set-window-buffer (selected-window) source-buffer)
+            (with-current-buffer chat-buffer
+              (expect (eca-chat-inline--response-seen-p session)
+                      :to-be-truthy)
+              (expect (eca-chat-inline--response-seen-p
+                       (make-eca--session :id "session-2"))
+                      :to-be nil)
+              (expect (eca-chat-inline--response-seen-p nil) :to-be nil))))
+
+        (it "marks the chat read once redisplay shows the overlay's buffer"
+          (let ((eca--sessions (list (cons "session-1" session))))
+            (save-window-excursion
+              (set-window-buffer (selected-window) away-buffer)
+              (eca-chat-inline-test--finish-turn session chat-buffer)
+              (expect (eca-chat-unread-p chat-buffer) :to-be-truthy)
+              (spy-on 'eca-chat--notify-status-changed)
+              ;; Another buffer redisplaying does not read the answer.
+              (eca-chat-inline-test--redisplay (selected-window))
+              (expect (eca-chat-unread-p chat-buffer) :to-be-truthy)
+              (set-window-buffer (selected-window) source-buffer)
+              (eca-chat-inline-test--redisplay (selected-window))
+              (expect (eca-chat-unread-p chat-buffer) :to-be nil)
+              (expect 'eca-chat--notify-status-changed
+                      :to-have-been-called-with session)
+              ;; Merely showing the overlay must not select the chat.
+              (expect (eca--session-last-chat-buffer session) :to-be nil))))
+
+        (it "keeps the chat unread while the overlays are hidden"
+          (let ((eca--sessions (list (cons "session-1" session))))
+            (with-current-buffer chat-buffer
+              (setq-local eca-chat--unread t))
+            (save-window-excursion
+              (set-window-buffer (selected-window) source-buffer)
+              (eca-chat-inline--set-overlays-hidden t)
+              (eca-chat-inline-test--redisplay (selected-window))
+              (expect (eca-chat-unread-p chat-buffer) :to-be-truthy)
+              ;; Showing the overlays back redisplays their buffer.
+              (eca-chat-inline--set-overlays-hidden nil)
+              (eca-chat-inline-test--redisplay (selected-window))
+              (expect (eca-chat-unread-p chat-buffer) :to-be nil))))
+
+        (it "keeps the chat unread in a hidden or iconified frame"
+          (let ((eca--sessions (list (cons "session-1" session))))
+            (with-current-buffer chat-buffer
+              (setq-local eca-chat--unread t))
+            (save-window-excursion
+              (set-window-buffer (selected-window) source-buffer)
+              (dolist (visibility '(nil icon))
+                (cl-letf (((symbol-function 'frame-visible-p)
+                           (lambda (&optional _frame) visibility)))
+                  (eca-chat-inline-test--redisplay (selected-window)))
+                (expect (eca-chat-unread-p chat-buffer) :to-be-truthy)))))))
 
     (describe "toggle overlays"
       (after-each

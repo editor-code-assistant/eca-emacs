@@ -67,6 +67,15 @@ does not need focus, and you do not need to scroll to the end. Unread state
 belongs to the open chat buffer and is not saved across closing or restarting
 chats.
 
+An inline chat (`eca-chat-inline-prompt`) is read in its overlay: its answer
+counts as seen while the buffer of the overlay is displayed in a visible
+frame, even though its chat buffer is not. It only becomes unread when that
+buffer is out of view, the overlays are hidden or the overlay was dismissed,
+and displaying the buffer with its overlay shown clears it.
+
+On Doom Emacs, the workspace tabline also shows `●` before the workspaces
+with an unread chat, see [Doom Emacs workspaces](#doom-emacs-workspaces).
+
 Customize `eca-chat-tab-unread-face` for unread tabs (inherits `success`, in
 bold) and `eca-workspaces-unread-face` for dashboard unread hints and counts
 (inherits `success`).
@@ -383,9 +392,12 @@ workspace is killed and the previous one, showing a chat, is restored).
 
 With the `:ui workspaces` module, the workspace tabline is colored with the
 ECA session status of each workspace: orange when a chat waits on you (pending
-approval or question), dim yellow while a chat is running. Customize the
-colors via the `eca-doom-workspace-tab-attention-face` and
-`eca-doom-workspace-tab-running-face` faces, or disable with:
+approval or question), dim yellow while a chat is running. A workspace with an
+[unread response](#unread-responses) shows a green `●` before its name, and
+its name is green too unless one of those colors applies. Customize the
+colors via the `eca-doom-workspace-tab-attention-face`,
+`eca-doom-workspace-tab-running-face` and `eca-doom-workspace-tab-unread-face`
+faces, or disable with:
 
 ```elisp
 (setq eca-doom-workspace-tabs nil)

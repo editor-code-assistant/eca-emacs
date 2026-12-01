@@ -207,7 +207,7 @@ whitespace."
                                        ", "))
                               'face 'eca-workspaces-tree-chat-details-face))
                  (lambda () (eca-workspaces--toggle-session session-id))))
-         (unread-count (-count #'eca-chat-unread-p (eca-chat-buffers session)))
+         (unread-count (eca-chat-session-unread-count session))
          (summary (concat
                    (propertize
                     (concat

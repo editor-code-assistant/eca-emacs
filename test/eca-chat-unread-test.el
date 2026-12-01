@@ -86,6 +86,56 @@
           (eca-chat--set-chat-loading session nil))
         (expect (eca-chat-unread-p chat) :to-be-truthy)))
 
+    (it "does not mark a turn unread when its response shows elsewhere"
+      (let* ((calls nil)
+             (eca-chat-response-seen-functions
+              (list (lambda (s) (push (cons s (current-buffer)) calls) nil)
+                    (lambda (_s) t))))
+        (with-current-buffer chat
+          (eca-chat--set-chat-loading session t)
+          (eca-chat--set-chat-loading session nil))
+        (expect (eca-chat-unread-p chat) :to-be nil)
+        ;; Called with the session, in the chat buffer that finished.
+        (expect calls :to-equal (list (cons session chat)))))
+
+    (it "marks a turn unread when no seen function claims its response"
+      (let ((eca-chat-response-seen-functions (list #'ignore)))
+        (with-current-buffer chat
+          (eca-chat--set-chat-loading session t)
+          (eca-chat--set-chat-loading session nil))
+        (expect (eca-chat-unread-p chat) :to-be-truthy)))
+
+    (it "does not ask seen functions about a displayed chat"
+      (save-window-excursion
+        (set-window-buffer (selected-window) chat)
+        (let ((eca-chat-response-seen-functions
+               (list (lambda (_s) (error "Should not be called")))))
+          (with-current-buffer chat
+            (eca-chat--set-chat-loading session t)
+            (eca-chat--set-chat-loading session nil))
+          (expect (eca-chat-unread-p chat) :to-be nil))))
+
+    (it "counts a failing seen function as unseen and still ends the turn"
+      (let ((debug-on-error nil)
+            (inhibit-message t)
+            (eca-chat-response-seen-functions
+             (list (lambda (_s) (error "Boom")))))
+        (with-current-buffer chat
+          (eca-chat--set-chat-loading session t)
+          (expect (eca-chat--set-chat-loading session nil) :not :to-throw)
+          (expect eca-chat--unread :to-be-truthy)
+          (expect eca-chat--chat-loading :to-be nil)
+          (expect eca-chat--modeline-timer :to-be nil))))
+
+    (it "counts the live unread chats of a session"
+      (expect (eca-chat-session-unread-count session) :to-equal 0)
+      (dolist (buffer (list chat sibling))
+        (with-current-buffer buffer
+          (setq-local eca-chat--unread t)))
+      (expect (eca-chat-session-unread-count session) :to-equal 2)
+      (kill-buffer sibling)
+      (expect (eca-chat-session-unread-count session) :to-equal 1))
+
     (it "does not invent an unread response for an idle or untimed stop"
       (with-current-buffer chat
         (eca-chat--set-chat-loading session nil)

@@ -14,8 +14,8 @@
 
 (defun eca-doom-test--make-chat-buffer (name &optional state session-id)
   "Create a chat-like buffer NAME with STATE caching SESSION-ID.
-STATE is one of `approval', `question', `loading', `stopping' or
-nil.  The buffer only mimics `eca-chat-mode' by setting
+STATE is one of `approval', `question', `loading', `stopping',
+`unread' or nil.  The buffer only mimics `eca-chat-mode' by setting
 `major-mode' so `derived-mode-p' matches without running the full
 mode setup."
   (let ((buf (generate-new-buffer name)))
@@ -29,7 +29,8 @@ mode setup."
                             'eca-tool-call-pending-approval-accept t)))
         ('question (setq-local eca-chat--pending-questions (list '(:question "q"))))
         ('loading (setq-local eca-chat--chat-loading t))
-        ('stopping (setq-local eca-chat--chat-loading 'stopping))))
+        ('stopping (setq-local eca-chat--chat-loading 'stopping))
+        ('unread (setq-local eca-chat--unread t))))
     buf))
 
 (defun eca-doom-test--make-session (id buffers &optional folders)
@@ -212,7 +213,102 @@ WORKSPACES is an alist of (name . buffers) mimicking perspectives."
           (eca-doom-test--with-doom (list (cons "code" (list chat)))
             (expect (eca-doom--tabline-decorate "weird" '("code"))
                     :to-equal "weird"))
-        (kill-buffer chat)))))
+        (kill-buffer chat))))
+
+  (it "marks and colors a workspace with an unread response"
+    (let* ((read-chat (eca-doom-test--make-chat-buffer "*dt-read*" nil 1))
+           (unread-chat (eca-doom-test--make-chat-buffer "*dt-u*" 'unread 2))
+           (s1 (eca-doom-test--make-session 1 (list read-chat)))
+           (s2 (eca-doom-test--make-session 2 (list unread-chat)))
+           (eca--sessions (list (cons 1 s1) (cons 2 s2))))
+      (unwind-protect
+          (eca-doom-test--with-doom (list (cons "main" (list read-chat))
+                                          (cons "code" (list unread-chat)))
+            (let* ((tabline (eca-doom-test--tabline '("main" "code")))
+                   (result (eca-doom--tabline-decorate tabline
+                                                       '("main" "code")))
+                   (marker-face (ensure-list
+                                 (eca-doom-test--face-at result "●")))
+                   (name-face (ensure-list
+                               (eca-doom-test--face-at result "code"))))
+              (expect result :to-equal " [1] main   [2] ● code ")
+              ;; The marker keeps the face of its tab under the unread one.
+              (expect (car marker-face)
+                      :to-be 'eca-doom-workspace-tab-unread-face)
+              (expect (memq '+workspace-tab-face marker-face) :to-be-truthy)
+              (expect (car name-face)
+                      :to-be 'eca-doom-workspace-tab-unread-face)
+              (expect (eca-doom-test--face-at result "main")
+                      :to-equal '+workspace-tab-face)
+              ;; The tabline of Doom is not modified in place.
+              (expect (eca-doom-test--face-at tabline "code")
+                      :to-equal '+workspace-tab-face)))
+        (mapc #'kill-buffer (list read-chat unread-chat)))))
+
+  (it "keeps the running and attention colors ahead of unread"
+    (let* ((running (eca-doom-test--make-chat-buffer "*dt-ur*" 'loading 1))
+           (done (eca-doom-test--make-chat-buffer "*dt-ud*" 'unread 1))
+           (asking (eca-doom-test--make-chat-buffer "*dt-ua*" 'approval 2))
+           (seen (eca-doom-test--make-chat-buffer "*dt-us*" 'unread 2))
+           (s1 (eca-doom-test--make-session 1 (list running done)))
+           (s2 (eca-doom-test--make-session 2 (list asking seen)))
+           (eca--sessions (list (cons 1 s1) (cons 2 s2))))
+      (unwind-protect
+          (eca-doom-test--with-doom (list (cons "run" (list running))
+                                          (cons "ask" (list asking)))
+            (let* ((tabline (eca-doom-test--tabline '("run" "ask")))
+                   (result (eca-doom--tabline-decorate tabline
+                                                       '("run" "ask")))
+                   (run-face (ensure-list
+                              (eca-doom-test--face-at result "run")))
+                   (ask-face (ensure-list
+                              (eca-doom-test--face-at result "ask"))))
+              ;; Both still tell they have an unread response.
+              (expect result :to-equal " [1] ● run   [2] ● ask ")
+              (expect (car (ensure-list
+                            (eca-doom-test--face-at result "●")))
+                      :to-be 'eca-doom-workspace-tab-unread-face)
+              (expect (car run-face)
+                      :to-be 'eca-doom-workspace-tab-running-face)
+              (expect (memq 'eca-doom-workspace-tab-unread-face run-face)
+                      :to-be nil)
+              (expect (car ask-face)
+                      :to-be 'eca-doom-workspace-tab-attention-face)
+              (expect (memq 'eca-doom-workspace-tab-unread-face ask-face)
+                      :to-be nil)))
+        (mapc #'kill-buffer (list running done asking seen)))))
+
+  (it "drops the marker once the response is read"
+    (let* ((chat (eca-doom-test--make-chat-buffer "*dt-ur2*" 'unread 1))
+           (session (eca-doom-test--make-session 1 (list chat)))
+           (eca--sessions (list (cons 1 session))))
+      (unwind-protect
+          (eca-doom-test--with-doom (list (cons "code" (list chat)))
+            (let ((tabline (eca-doom-test--tabline '("code"))))
+              (expect (eca-doom--tabline-decorate tabline '("code"))
+                      :to-equal " [1] ● code ")
+              (with-current-buffer chat
+                (setq-local eca-chat--unread nil))
+              (let ((result (eca-doom--tabline-decorate tabline '("code"))))
+                (expect result :to-equal tabline)
+                (expect (eca-doom-test--face-at result "code")
+                        :to-equal '+workspace-tab-face))))
+        (kill-buffer chat))))
+
+  (it "does not mark a workspace whose unread chat was killed"
+    (let* ((chat (eca-doom-test--make-chat-buffer "*dt-uk*" 'unread 1))
+           (other (generate-new-buffer "*dt-uk-file*"))
+           (session (eca-doom-test--make-session 1 (list chat)))
+           (eca--sessions (list (cons 1 session))))
+      (with-current-buffer other
+        (setq-local eca--session-id-cache 1))
+      (kill-buffer chat)
+      (unwind-protect
+          (eca-doom-test--with-doom (list (cons "code" (list other)))
+            (let ((tabline (eca-doom-test--tabline '("code"))))
+              (expect (eca-doom--tabline-decorate tabline '("code"))
+                      :to-equal tabline)))
+        (kill-buffer other)))))
 
 (describe "eca-doom--tabline-advice"
 

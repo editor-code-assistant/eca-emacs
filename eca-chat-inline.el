@@ -290,6 +290,8 @@ when the buffer changed while the prompt minibuffer was open
     (overlay-put ov 'help-echo "ECA inline prompt")
     (add-hook 'kill-buffer-hook
               #'eca-chat-inline--on-source-buffer-killed nil t)
+    (add-hook 'pre-redisplay-functions
+              #'eca-chat-inline--clear-unread-when-visible nil t)
     (eca-chat-inline--viewport-mode 1)
     (eca-chat-inline--refresh ov)
     ov))
@@ -690,6 +692,54 @@ Subscribed to `eca-chat-session-status-changed-functions'."
           (when (buffer-local-value 'eca-chat--pending-questions buf)
             (eca-chat-inline--set-status
              ov "Question pending, open the chat to answer"))))))))
+
+;;;; Unread responses
+
+(defun eca-chat-inline--overlay-seen-p (ov)
+  "Return non-nil when inline overlay OV can be seen.
+It can when overlays are not hidden and a window of a visible frame
+displays its buffer, wherever the overlay is in the buffer."
+  (when-let* (((not eca-chat-inline--overlays-hidden))
+              (buffer (overlay-buffer ov)))
+    (get-buffer-window buffer 'visible)))
+
+(defun eca-chat-inline--response-seen-p (session)
+  "Return non-nil when an inline overlay shows the current chat's answer.
+The overlay must be bound to this chat of SESSION and be seen, see
+`eca-chat-inline--overlay-seen-p'.  Bound to
+`eca-chat-response-seen-functions': an inline answer is read in its
+overlay, so the hidden chat buffer behind it must not make the chat
+unread."
+  (when-let* ((ov (eca-chat-inline--live-overlay eca-chat--id)))
+    (and session
+         (equal (overlay-get ov 'eca-chat-inline--session-id)
+                (eca--session-id session))
+         (eca-chat-inline--overlay-seen-p ov))))
+
+(defun eca-chat-inline--clear-unread-when-visible (window)
+  "Mark read the inline chats whose overlay WINDOW displays.
+Bound buffer-locally to `pre-redisplay-functions' in the buffers
+inline overlays are created in, as in chat buffers, so an answer
+that finished out of view is read once its overlay shows: WINDOW
+must be in a visible frame and the overlays not hidden."
+  (when (and eca-chat-inline--chat-id->overlay
+             (not eca-chat-inline--overlays-hidden)
+             (window-live-p window)
+             (eq t (frame-visible-p (window-frame window))))
+    (let ((buffer (window-buffer window)))
+      ;; Clearing notifies the status change, whose subscribers may
+      ;; sweep dead overlays from the registry.
+      (dolist (entry (copy-sequence eca-chat-inline--chat-id->overlay))
+        (-let* (((chat-id . ov) entry))
+          (when-let* (((eq (overlay-buffer ov) buffer))
+                      (session (eca-get eca--sessions
+                                        (overlay-get
+                                         ov 'eca-chat-inline--session-id)))
+                      (chat-buffer (eca-chat-inline--chat-buffer
+                                    session chat-id))
+                      ((eca-chat-unread-p chat-buffer)))
+            (with-current-buffer chat-buffer
+              (eca-chat--clear-unread session))))))))
 
 ;;;; Sending
 
@@ -1128,6 +1178,8 @@ Requires the `transient' package."
           #'eca-chat-inline--chat-deleted)
 (add-hook 'eca-chat-session-status-changed-functions
           #'eca-chat-inline--session-status-changed)
+(add-hook 'eca-chat-response-seen-functions
+          #'eca-chat-inline--response-seen-p)
 
 (provide 'eca-chat-inline)
 ;;; eca-chat-inline.el ends here

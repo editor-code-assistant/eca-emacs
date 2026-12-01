@@ -13,8 +13,9 @@
 ;;  it also decorates the workspaces tabline, coloring each workspace
 ;;  tab according to the status of its related ECA session: orange
 ;;  when waiting for an approval/question, dim yellow while a chat is
-;;  running (disable with `eca-doom-workspace-tabs'), and stops the
-;;  ECA session of a killed workspace (disable with
+;;  running, plus a green `●' before its name when a chat has an
+;;  unread response (disable with `eca-doom-workspace-tabs'), and
+;;  stops the ECA session of a killed workspace (disable with
 ;;  `eca-doom-stop-session-on-workspace-kill').  Enabled automatically
 ;;  on Doom.
 ;;
@@ -37,7 +38,8 @@
   "Whether to decorate the Doom workspace tabline with ECA status.
 When non-nil, workspaces related to an ECA session that is running
 or waiting for user approval are colored in the tabline shown by
-`+workspace/display' and after workspace switches.  Only used in
+`+workspace/display' and after workspace switches, and those with
+an unread chat response show a `●' before their name.  Only used in
 Doom Emacs with the `:ui workspaces' module enabled."
   :type 'boolean
   :group 'eca)
@@ -62,6 +64,14 @@ tool call approval or question."
 (defface eca-doom-workspace-tab-running-face
   '((t :inherit eca-chat-tab-inactive-active-face))
   "Face for Doom workspace tabs with a running ECA chat."
+  :group 'eca)
+
+(defface eca-doom-workspace-tab-unread-face
+  '((t :inherit eca-chat-tab-unread-face))
+  "Face for Doom workspace tabs with an unread ECA chat response.
+Used for the `●' marker before the workspace name, and for the name
+when no chat of the workspace session is running or waiting on the
+user, as those colors take precedence."
   :group 'eca)
 
 (defun eca-doom-real-buffer-p (buffer)
@@ -136,31 +146,57 @@ Errors are reported without aborting the workspace kill."
     ('running 'eca-doom-workspace-tab-running-face)
     (_ nil)))
 
-(defun eca-doom--decorate-segment (tabline index name face)
+(defun eca-doom--unread-marker (props)
+  "Return the unread marker with the text properties PROPS.
+PROPS are those of the segment the marker goes in, so it keeps the
+segment's face under `eca-doom-workspace-tab-unread-face'."
+  (let ((marker (apply #'propertize "● " props)))
+    (add-face-text-property 0 (length marker)
+                            'eca-doom-workspace-tab-unread-face nil marker)
+    marker))
+
+(defun eca-doom--decorate-segment (tabline index name face &optional unread)
   "Apply FACE to the workspace NAME segment at INDEX in TABLINE.
-Return the decorated tabline, or TABLINE unchanged when the
-segment is not found."
+With UNREAD, also put the unread marker before NAME, see
+`eca-doom--unread-marker'.  Return the decorated tabline, or
+TABLINE unchanged when the segment is not found."
   (let ((regexp (format " \\[%d\\] \\(%s\\) " index (regexp-quote name))))
     (if (string-match regexp tabline)
-        (let ((result (copy-sequence tabline)))
-          (add-face-text-property (match-beginning 1) (match-end 1)
+        (let* ((start (match-beginning 1))
+               (end (match-end 1))
+               (marker (if unread
+                           (eca-doom--unread-marker
+                            (text-properties-at start tabline))
+                         ""))
+               (result (concat (substring tabline 0 start)
+                               marker
+                               (substring tabline start))))
+          (add-face-text-property (+ start (length marker))
+                                  (+ end (length marker))
                                   face nil result)
           result)
       tabline)))
 
 (defun eca-doom--tabline-decorate (tabline names)
   "Return TABLINE with NAMES segments decorated by ECA session status.
-Return nil when `eca-doom-workspace-tabs' is nil or TABLINE is not
-a string, so callers can fall back to the original value."
+The workspaces whose session has an unread chat response also get a
+marker before their name, colored by the unread face unless the
+session is running or waiting on the user.  Return nil when
+`eca-doom-workspace-tabs' is nil or TABLINE is not a string, so
+callers can fall back to the original value."
   (when (and eca-doom-workspace-tabs (stringp tabline))
     (let ((result tabline))
       (-each-indexed names
         (lambda (index name)
-          (when-let* ((session (eca-doom--session-for-workspace name))
-                      (face (eca-doom--status-face
-                             (eca-chat-session-status session))))
-            (setq result (eca-doom--decorate-segment result (1+ index)
-                                                     name face)))))
+          (when-let* ((session (eca-doom--session-for-workspace name)))
+            (let* ((unread (> (eca-chat-session-unread-count session) 0))
+                   (face (or (eca-doom--status-face
+                              (eca-chat-session-status session))
+                             (and unread
+                                  'eca-doom-workspace-tab-unread-face))))
+              (when face
+                (setq result (eca-doom--decorate-segment
+                              result (1+ index) name face unread)))))))
       result)))
 
 (defvar eca-doom--last-tabline nil
