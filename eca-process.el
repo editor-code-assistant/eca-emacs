@@ -134,6 +134,16 @@ If current `gc-cons-threshold` is lower use that on filter server messages.'"
   :type 'integer
   :group 'eca)
 
+(defcustom eca-process-stderr-max-size (* 10 1024 1024)
+  "Maximum size, in characters, of the eca server stderr buffer.
+Past it, the oldest lines of the log are dropped.  A server logging
+at debug level, e.g. with \"--log-level debug\" in `eca-extra-args',
+writes there each request it sends, which can add up to gigabytes
+over a long session.  nil keeps the whole log."
+  :group 'eca
+  :type '(choice (const :tag "Unlimited" nil)
+                 (integer :tag "Characters")))
+
 (defun eca-process--buffer-name (session)
   "Return the process buffer name for SESSION."
   (format "<eca[%s]:%s>"
@@ -145,6 +155,99 @@ If current `gc-cons-threshold` is lower use that on filter server messages.'"
   (format "<eca:stderr[%s]:%s>"
           (eca--session-project-name session)
           (eca--session-id session)))
+
+(defconst eca-process--nrepl-port-regexp "started on port \\([0-9]+\\)"
+  "Matches the line where the server logs the port of its nREPL.")
+
+(defvar-local eca-process--stderr-closed nil
+  "Non-nil in the stderr buffer of a closed session.")
+(put 'eca-process--stderr-closed 'permanent-local t)
+
+(defvar-local eca-process--stderr-trimmed-nrepl-port nil
+  "The nREPL port logged in lines since trimmed from this buffer.")
+(put 'eca-process--stderr-trimmed-nrepl-port 'permanent-local t)
+
+(defvar-local eca-process--stderr-trim-timer nil
+  "The timer that trims this stderr buffer, while one is pending.")
+
+(defun eca-process--stderr-buffer (session)
+  "Return the buffer logging the stderr of SESSION's server.
+It has no undo: a log only grows, and recording its changes would
+copy each line dropped or erased into the undo list.  It keeps
+within `eca-process-stderr-max-size'."
+  (let ((buffer (get-buffer-create (eca-process--stderr-buffer-name session))))
+    (with-current-buffer buffer
+      (buffer-disable-undo)
+      (add-hook 'after-change-functions
+                #'eca-process--stderr-after-change nil t))
+    buffer))
+
+(defun eca-process--stderr-after-change (&rest _)
+  "Schedule trimming the current stderr buffer once it gets too big.
+From a timer: the process filter inserting the output expects the
+text before it to stay put until it's done."
+  (when (and eca-process-stderr-max-size
+             (> (buffer-size) eca-process-stderr-max-size)
+             (not eca-process--stderr-trim-timer))
+    (setq eca-process--stderr-trim-timer
+          (run-at-time 0 nil #'eca-process--trim-stderr (current-buffer)))))
+(put 'eca-process--stderr-after-change 'permanent-local-hook t)
+
+(defun eca-process--trim-stderr (buffer)
+  "Drop the oldest lines of stderr BUFFER once past its maximum size.
+Keeps the newest four fifths of `eca-process-stderr-max-size', from
+a line start, so that it trims once per fifth of the limit logged
+rather than at each line.  Remembers the nREPL port the dropped
+lines log, for `eca-debug-nrepl-connect'."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq eca-process--stderr-trim-timer nil)
+      (when (and eca-process-stderr-max-size
+                 (> (buffer-size) eca-process-stderr-max-size))
+        (save-excursion
+          (save-restriction
+            (widen)
+            (let* ((keep (max 0 (/ (* eca-process-stderr-max-size 4) 5)))
+                   (cut (max (point-min) (- (point-max) keep)))
+                   (inhibit-read-only t))
+              (goto-char cut)
+              ;; From a line start, unless the last line alone is longer.
+              (when (and (not (bolp))
+                         (search-forward "\n" nil t)
+                         (< (point) (point-max)))
+                (setq cut (point)))
+              (unless eca-process--stderr-trimmed-nrepl-port
+                (goto-char (point-min))
+                (when (re-search-forward eca-process--nrepl-port-regexp cut t)
+                  (setq eca-process--stderr-trimmed-nrepl-port
+                        (string-to-number (match-string 1)))))
+              (delete-region (point-min) cut))))))))
+
+(defun eca-process--stderr-nrepl-port ()
+  "Return the nREPL port the current stderr buffer logged, or nil.
+The first one logged: in lines since trimmed, if any, else in the
+buffer."
+  (or eca-process--stderr-trimmed-nrepl-port
+      (save-excursion
+        (goto-char (point-min))
+        (when (re-search-forward eca-process--nrepl-port-regexp nil t)
+          (string-to-number (match-string 1))))))
+
+(defun eca-process--close-stderr-buffer (buffer)
+  "Keep the stderr BUFFER of a closed session, killing older ones.
+Renames it with a :closed suffix.  Only the stderr of the session
+closed last is kept: this kills the stderr buffers of the sessions
+closed before.  Does nothing when BUFFER is already closed."
+  (when (and (buffer-live-p buffer)
+             (not (buffer-local-value 'eca-process--stderr-closed buffer)))
+    (with-current-buffer buffer
+      (rename-buffer (concat (buffer-name) ":closed") t)
+      (setq-local mode-line-format '("*Closed session*"))
+      (setq eca-process--stderr-closed t))
+    (dolist (other (buffer-list))
+      (when (and (not (eq other buffer))
+                 (buffer-local-value 'eca-process--stderr-closed other))
+        (kill-buffer other)))))
 
 (defcustom eca-server-releases-cache-ttl 3600
   "Time-to-live (seconds) for the cached eca server releases list.
@@ -646,7 +749,8 @@ Call HANDLE-MSG for new msgs processed."
     (eca-process--cleanup-old-server)
     (-let* (((result &as &plist :decision decision :command command) (eca-process--server-command))
             (start-process-fn (lambda ()
-                                (let ((command (append command eca-extra-args)))
+                                (let ((command (append command eca-extra-args))
+                                      (stderr-buffer (eca-process--stderr-buffer session)))
                                   (when eca-process-wrapper-function
                                     (setq command
                                           (funcall eca-process-wrapper-function
@@ -660,15 +764,13 @@ Call HANDLE-MSG for new msgs processed."
                                          :name "eca"
                                          :command command
                                          :buffer (eca-process--buffer-name session)
-                                         :stderr (get-buffer-create (eca-process--stderr-buffer-name session))
+                                         :stderr stderr-buffer
                                          :filter (eca-process--make-filter handle-msg)
                                          :sentinel (lambda (process exit-str)
                                                      (unless (process-live-p process)
-                                                       (when-let* ((name (eca-process--stderr-buffer-name session))
-                                                                   (buf (get-buffer name)))
-                                                         (with-current-buffer buf
-                                                           (rename-buffer (concat (buffer-name) ":closed") t)
-                                                           (setq-local mode-line-format '("*Closed session*"))))
+                                                       ;; Its own buffer: by then, its name may
+                                                       ;; be another session's.
+                                                       (eca-process--close-stderr-buffer stderr-buffer)
                                                        (eca-delete-session session)
                                                        (eca-info "process has exited (%s)" (s-trim exit-str))))
                                          :file-handler t
@@ -704,22 +806,11 @@ Call HANDLE-MSG for new msgs processed."
   (when session
     (kill-process (eca--session-process session))
     (kill-buffer (eca-process--buffer-name session))
-    ;; Rename stderr buffer to closed and clean up older closed ones
-    (let ((stderr-buffer (get-buffer (eca-process--stderr-buffer-name session))))
-      (when stderr-buffer
-        (with-current-buffer stderr-buffer
-          (rename-buffer (concat (buffer-name) ":closed") t)
-          (setq-local mode-line-format '("*Closed session*"))
-          (when-let* ((win (get-buffer-window (current-buffer))))
-            (quit-window nil win))
-          ;; Keep only the most recently closed stderr buffer; kill older ones.
-          ;; Only kill :closed buffers — never non-closed ones which belong
-          ;; to active sessions.
-          (let ((current (current-buffer)))
-            (dolist (b (buffer-list))
-              (when (and (not (eq b current))
-                         (string-match-p "^<eca:stderr:.*>:closed" (buffer-name b)))
-                (kill-buffer b)))))))))
+    (when-let* ((stderr-buffer
+                 (get-buffer (eca-process--stderr-buffer-name session))))
+      (when-let* ((win (get-buffer-window stderr-buffer)))
+        (quit-window nil win))
+      (eca-process--close-stderr-buffer stderr-buffer))))
 
 (defun eca-process-show-stderr (session)
   "Open the eca process stderr buffer for SESSION."

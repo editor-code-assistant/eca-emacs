@@ -8,6 +8,12 @@
 (defvar tramp-ssh-controlmaster-options)
 (defvar tramp-use-ssh-controlmaster-options)
 
+(defun eca-process-test--kill-stderr-buffers ()
+  "Kill the stderr buffers the specs created."
+  (dolist (buffer (buffer-list))
+    (when (string-prefix-p "<eca:stderr" (buffer-name buffer))
+      (kill-buffer buffer))))
+
 (describe "eca-process--server-command"
   (before-each
     (setq eca-custom-command nil)
@@ -213,7 +219,161 @@
       (expect (eca--session-process session) :to-be 'fake-process)
       (let ((args (spy-calls-args-for 'eca-process--make-process 0)))
         (expect (plist-get args :command) :to-equal '("eca" "server"))
-        (expect (plist-get args :file-handler) :to-be t)))))
+        (expect (plist-get args :file-handler) :to-be t))))
+
+  (describe "when the server exits"
+    (before-each
+      (spy-on 'eca-info)
+      (spy-on 'eca-delete-session)
+      (spy-on 'eca-process--cleanup-old-server)
+      (spy-on 'eca-process--server-command
+              :and-return-value (list :decision 'custom
+                                      :command (list "eca" "server")))
+      (spy-on 'eca-process--make-process :and-return-value 'fake-process))
+
+    (after-each
+      (eca-process-test--kill-stderr-buffers))
+
+    (it "closes its stderr buffer, killing the one closed before"
+      (let ((older (eca-process--stderr-buffer (make-eca--session :id 1)))
+            (session (make-eca--session :id 2)))
+        (eca-process--close-stderr-buffer older)
+        (eca-process-start session #'ignore #'ignore)
+        (let* ((args (spy-calls-args-for 'eca-process--make-process 0))
+               (stderr (plist-get args :stderr)))
+          (funcall (plist-get args :sentinel) 'fake-process "finished\n")
+          (expect (buffer-name stderr)
+                  :to-equal "<eca:stderr[unknown]:2>:closed")
+          (expect (buffer-live-p older) :to-be nil)
+          (expect 'eca-delete-session :to-have-been-called-with session))))
+
+    (it "leaves alone a later stderr buffer with the same name"
+      (let ((session (make-eca--session :id 1)))
+        (eca-process-start session #'ignore #'ignore)
+        (let* ((args (spy-calls-args-for 'eca-process--make-process 0))
+               (stderr (plist-get args :stderr))
+               later)
+          ;; Stopped first, as `eca-process-stop' does, before its
+          ;; sentinel runs.
+          (eca-process--close-stderr-buffer stderr)
+          (setq later (eca-process--stderr-buffer session))
+          (funcall (plist-get args :sentinel) 'fake-process "killed\n")
+          (expect (buffer-name later) :to-equal "<eca:stderr[unknown]:1>")
+          (expect (buffer-local-value 'eca-process--stderr-closed later)
+                  :to-be nil)
+          (expect (buffer-live-p stderr) :to-be t))))))
+
+(describe "eca-process--stderr-buffer"
+  (after-each
+    (eca-process-test--kill-stderr-buffers))
+
+  (it "has no undo, so dropping lines doesn't copy them"
+    (let ((buffer (eca-process--stderr-buffer (make-eca--session :id 1))))
+      (expect (buffer-name buffer) :to-equal "<eca:stderr[unknown]:1>")
+      (expect (buffer-local-value 'buffer-undo-list buffer) :to-be t)))
+
+  (it "schedules one trim once past eca-process-stderr-max-size"
+    (let ((eca-process-stderr-max-size 100)
+          (buffer (eca-process--stderr-buffer (make-eca--session :id 1))))
+      (spy-on 'run-at-time :and-return-value 'fake-timer)
+      (with-current-buffer buffer
+        (insert (make-string 100 ?x))
+        (expect 'run-at-time :not :to-have-been-called)
+        (insert "x")
+        (insert "x")
+        (expect (spy-calls-count 'run-at-time) :to-equal 1)
+        (expect (spy-calls-args-for 'run-at-time 0)
+                :to-equal (list 0 nil #'eca-process--trim-stderr buffer)))))
+
+  (it "keeps trimming after a major mode change"
+    (let ((buffer (eca-process--stderr-buffer (make-eca--session :id 1))))
+      (with-current-buffer buffer
+        (fundamental-mode)
+        (expect (memq #'eca-process--stderr-after-change after-change-functions)
+                :to-be-truthy)))))
+
+(describe "eca-process--trim-stderr"
+  (it "drops the oldest lines, keeping four fifths of the limit"
+    (let ((eca-process-stderr-max-size 103))
+      (with-temp-buffer
+        (dotimes (i 30)
+          (insert (format "line %02d\n" i)))
+        (eca-process--trim-stderr (current-buffer))
+        (expect (buffer-string)
+                :to-equal (mapconcat (lambda (i) (format "line %02d\n" i))
+                                     (number-sequence 20 29) "")))))
+
+  (it "keeps the end of a line longer than that"
+    (let ((eca-process-stderr-max-size 100))
+      (with-temp-buffer
+        (insert (make-string 300 ?x) "\n")
+        (eca-process--trim-stderr (current-buffer))
+        (expect (buffer-string) :to-equal (concat (make-string 79 ?x) "\n")))))
+
+  (it "does nothing within the limit, or without one"
+    (with-temp-buffer
+      (insert (make-string 300 ?x))
+      (let ((eca-process-stderr-max-size 300))
+        (eca-process--trim-stderr (current-buffer)))
+      (let ((eca-process-stderr-max-size nil))
+        (eca-process--trim-stderr (current-buffer)))
+      (expect (buffer-size) :to-equal 300)))
+
+  (it "remembers the nREPL port of the lines it drops"
+    (let ((eca-process-stderr-max-size 100))
+      (with-temp-buffer
+        (insert "10:00:00.000 INFO  nrepl server started on port 41234\n")
+        (expect (eca-process--stderr-nrepl-port) :to-equal 41234)
+        (dotimes (_ 20)
+          (insert "10:00:01.000 DEBUG some line\n"))
+        (eca-process--trim-stderr (current-buffer))
+        (expect (buffer-string) :not :to-match "started on port")
+        (expect (eca-process--stderr-nrepl-port) :to-equal 41234))))
+
+  (it "finds no nREPL port when none was logged"
+    (with-temp-buffer
+      (insert "10:00:00.000 INFO  started\n")
+      (expect (eca-process--stderr-nrepl-port) :to-be nil))))
+
+(describe "eca-process--close-stderr-buffer"
+  (after-each
+    (eca-process-test--kill-stderr-buffers))
+
+  (it "keeps only the stderr closed last, never a live one"
+    (let ((live (eca-process--stderr-buffer (make-eca--session :id 1)))
+          (older (eca-process--stderr-buffer (make-eca--session :id 2)))
+          (newer (eca-process--stderr-buffer (make-eca--session :id 3))))
+      (eca-process--close-stderr-buffer older)
+      (expect (buffer-name older) :to-equal "<eca:stderr[unknown]:2>:closed")
+      (eca-process--close-stderr-buffer newer)
+      (expect (buffer-live-p older) :to-be nil)
+      (expect (buffer-name newer) :to-equal "<eca:stderr[unknown]:3>:closed")
+      (expect (buffer-name live) :to-equal "<eca:stderr[unknown]:1>")))
+
+  (it "does nothing to a buffer closed already"
+    (let ((buffer (eca-process--stderr-buffer (make-eca--session :id 1))))
+      (eca-process--close-stderr-buffer buffer)
+      (eca-process--close-stderr-buffer buffer)
+      (expect (buffer-name buffer)
+              :to-equal "<eca:stderr[unknown]:1>:closed"))))
+
+(describe "eca-process-stop"
+  (after-each
+    (eca-process-test--kill-stderr-buffers))
+
+  (it "closes the stderr buffer, killing the one closed before"
+    (let* ((older (eca-process--stderr-buffer (make-eca--session :id 1)))
+           (session (make-eca--session :id 2 :process 'fake-process))
+           (stderr (eca-process--stderr-buffer session)))
+      (eca-process--close-stderr-buffer older)
+      (get-buffer-create (eca-process--buffer-name session))
+      (spy-on 'kill-process)
+      (eca-process-stop session)
+      (expect 'kill-process :to-have-been-called-with 'fake-process)
+      (expect (get-buffer (eca-process--buffer-name session)) :to-be nil)
+      (expect (buffer-live-p older) :to-be nil)
+      (expect (buffer-name stderr)
+              :to-equal "<eca:stderr[unknown]:2>:closed"))))
 
 (describe "eca-process--make-process"
   (before-all

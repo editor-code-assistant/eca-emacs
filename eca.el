@@ -365,15 +365,10 @@ is only usable asynchronously."
   (interactive)
   (eca-assert-session-running (eca-session))
   (with-current-buffer (eca-process--stderr-buffer-name (eca-session))
-    (save-excursion
-      (goto-char (point-min))
-      (when (re-search-forward "started on port \\([0-9]+\\)" nil t)
-
-        (when-let* ((nrepl-port (string-to-number (match-string 1))))
-          (save-match-data
-            (when (functionp 'cider-connect-clj)
-              (cider-connect-clj `(:host "localhost"
-                                   :port ,nrepl-port)))))))))
+    (when-let* ((nrepl-port (eca-process--stderr-nrepl-port)))
+      (when (functionp 'cider-connect-clj)
+        (cider-connect-clj `(:host "localhost"
+                             :port ,nrepl-port))))))
 
 ;;;###autoload
 (defun eca-version ()
