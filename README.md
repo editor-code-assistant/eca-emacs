@@ -336,6 +336,14 @@ You can access the transient menu with common commands via `M-x eca-transient-me
 | Settings: refresh current tab                 | <kbd>g</kbd>                        |
 | Settings: quit                                | <kbd>q</kbd>                        |
 | Settings: open transient menu                 | <kbd>C-c</kbd> <kbd>.</kbd>        |
+| MCPs tab: show/hide the details of a server   | <kbd>RET</kbd> / <kbd>TAB</kbd>    |
+| MCPs tab: start, stop, retry or connect       | <kbd>s</kbd>                        |
+| MCPs tab: enable/disable in the config        | <kbd>e</kbd>                        |
+| MCPs tab: edit the URL or command             | <kbd>E</kbd>                        |
+| MCPs tab: remove from the config              | <kbd>D</kbd>                        |
+| MCPs tab: logout                              | <kbd>L</kbd>                        |
+| MCPs tab: add a server                        | <kbd>+</kbd>                        |
+| MCPs tab: next/previous server                | <kbd>n</kbd> / <kbd>p</kbd>        |
 
 ## Features
 
