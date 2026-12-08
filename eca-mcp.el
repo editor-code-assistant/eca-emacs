@@ -1361,7 +1361,8 @@ the scroll of its windows on the same server."
   "Render the MCPs tab in WINDOW again when its layout would change.
 That is when the width of WINDOW, or whether its frame is graphic,
 differs from what the tab was laid out for."
-  (when (window-live-p window)
+  (when (and (window-live-p window)
+             (eq (current-buffer) (window-buffer window)))
     (with-current-buffer (window-buffer window)
       (unless (equal eca-mcp--laid-out-for
                      (cons (window-max-chars-per-line window)
