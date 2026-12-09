@@ -328,6 +328,46 @@ For the commands of `eca-process-test--unzip-script'."
         (expect on-error-err :to-be nil)
         (expect 'eca-error :to-have-been-called-with "%s" "Cannot start")))))
 
+(describe "eca-process--install-server"
+  (before-each
+    (spy-on 'eca-info)
+    (spy-on 'eca-process--check-sha256)
+    (spy-on 'eca-process--cleanup-old-server))
+
+  (it "extracts with unzip or ark under paths with spaces and quotes"
+    (assume (and (not (eq system-type 'windows-nt))
+                 (executable-find "bash")
+                 (executable-find "zip")
+                 (executable-find "unzip"))
+            "Needs bash, zip and unzip")
+    (eca-process-test--with-install-dir
+      (let* ((dir (file-name-directory eca-server-install-path))
+             (source (make-temp-file (expand-file-name "src " dir) t))
+             (bin (make-temp-file (expand-file-name "bin " dir) t))
+             (zip (expand-file-name "eca.zip" source))
+             (ark (expand-file-name "ark" bin)))
+        (write-region "new" nil (expand-file-name "eca" source) nil 'silent)
+        (let ((default-directory (file-name-as-directory source)))
+          (call-process "zip" nil nil nil "-q" zip "eca"))
+        ;; An ark doing what unzip does, if it gets the right arguments.
+        (write-region (concat "#!/bin/sh\n"
+                              "[ \"$1\" = -b ] && [ \"$2\" = -o ] &&"
+                              " unzip -qq -o \"$4\" -d \"$3\"\n")
+                      nil ark nil 'silent)
+        (set-file-modes ark #o755)
+        (dolist (case (list (cons "0.2.0" eca-ext-unzip-script)
+                            (cons "0.3.0" eca-ext-ark-script)))
+          (let ((eca-unzip-script (lambda () (cdr case)))
+                (process-environment
+                 (cons (concat "PATH=" bin path-separator (getenv "PATH"))
+                       process-environment))
+                (stage (make-temp-file
+                        (expand-file-name "stage it's $HOME " dir) t)))
+            (eca-process--install-server zip "https://example.com/eca.zip"
+                                         (car case) stage)
+            (expect (f-read (eca-process--server-path (car case)))
+                    :to-equal "new")))))))
+
 (describe "eca-process-start"
   (before-each
     (spy-on 'eca-process--schedule-cleanup))

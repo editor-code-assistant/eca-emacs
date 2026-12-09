@@ -111,11 +111,15 @@ version installed last, where the file system allows it."
 -nologo -ex bypass -command Expand-Archive -path '%s' -dest '%s'"
   "Powershell script to unzip file.")
 
-(defconst eca-ext-unzip-script "bash -c 'mkdir -p %2$s && unzip -qq -o %1$s -d %2$s'"
-  "Unzip script to unzip file.")
+(defconst eca-ext-unzip-script "bash -c 'mkdir -p \"$ECA_UNZIP_DEST\" && unzip -qq -o \"$ECA_UNZIP_ARCHIVE\" -d \"$ECA_UNZIP_DEST\"'"
+  "Unzip script to unzip file.
+Reads the paths from the environment, so that any character in them
+is safe, see `eca-unzip-script'.")
 
-(defconst eca-ext-ark-script "bash -c 'mkdir -p %2$s && ark -b -o %2$s %1$s'"
-  "Ark script to unzip file.")
+(defconst eca-ext-ark-script "bash -c 'mkdir -p \"$ECA_UNZIP_DEST\" && ark -b -o \"$ECA_UNZIP_DEST\" \"$ECA_UNZIP_ARCHIVE\"'"
+  "Ark script to unzip file.
+Reads the paths from the environment, so that any character in them
+is safe, see `eca-unzip-script'.")
 
 (defcustom eca-unzip-script (lambda ()
                               (cond ((and (eq system-type 'windows-nt)
@@ -128,7 +132,11 @@ version installed last, where the file system allows it."
                                     ((executable-find "pwsh") eca-ext-pwsh-script)
                                     ((executable-find "ark") eca-ext-ark-script)
                                     (t nil)))
-  "The script to unzip downloaded eca server."
+  "The script to unzip downloaded eca server.
+A function returning a shell command, formatted with the archive and
+the directory to extract it to, unquoted.  The command can also read
+them from the environment variables ECA_UNZIP_ARCHIVE and
+ECA_UNZIP_DEST, and quote them there, as the built-in ones do."
   :group 'eca
   :type 'string)
 
@@ -776,7 +784,13 @@ ever sees a partial binary there."
   (let ((extract-dir (f-join stage "extract"))
         (binary (eca-process--server-path version)))
     (mkdir extract-dir t)
-    (shell-command (format (funcall eca-unzip-script) zip extract-dir))
+    (let ((process-environment
+           (append (list (concat "ECA_UNZIP_ARCHIVE=" zip)
+                         (concat "ECA_UNZIP_DEST=" extract-dir))
+                   process-environment))
+          ;; Local, even when installing from a remote buffer.
+          (default-directory (file-name-as-directory stage)))
+      (shell-command (format (funcall eca-unzip-script) zip extract-dir)))
     (let ((new-binary (eca-process--find-extracted-binary
                        extract-dir (f-filename binary))))
       (unless new-binary
