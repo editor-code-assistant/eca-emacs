@@ -436,11 +436,17 @@ When ARG is current prefix, ask for workspace roots to use."
     (eca-start-session session)))
 
 (defun eca-stop-session (session)
-  "Stop SESSION if running."
+  "Stop SESSION if running.
+Stops its server even when it fails to answer the shutdown request,
+e.g. when it can't read its config."
   (when (eca-process-running-p session)
     (eca-info "Shutting down...")
-    (eca-api-request-sync session :method "shutdown")
-    (eca-api-notify session :method "exit")
+    (condition-case err
+        (eca-api-request-sync session :method "shutdown")
+      (error (eca-warn "Server failed to shut down (%s), killing it"
+                       (error-message-string err))))
+    (when (eca-process-running-p session)
+      (eca-api-notify session :method "exit"))
     (eca-process-stop session)
     (eca-chat-exit session)
     (eca-settings-exit session)

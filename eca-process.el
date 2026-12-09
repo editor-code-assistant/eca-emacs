@@ -85,7 +85,11 @@ binary if available."
           (if (eq system-type 'windows-nt)
               "eca.exe"
             "eca"))
-  "Path to the eca server binary."
+  "Path to the eca server binary.
+Each downloaded version gets its own directory, `versions/VERSION/'
+next to this path, which ECA starts it from and deletes once no
+process runs it anymore.  This path then links to the binary of the
+version installed last, where the file system allows it."
   :risky t
   :type 'file
   :group 'eca)
@@ -428,7 +432,149 @@ When VERSION is nil, returns PROPERTY from the latest release."
 (defun eca-process--get-current-server-version ()
   "Return the current version of installed server if available."
   (when (f-exists? eca-server-version-file-path)
-    (f-read eca-server-version-file-path)))
+    (let ((version (string-trim (f-read eca-server-version-file-path))))
+      (unless (string-empty-p version)
+        version))))
+
+(defun eca-process--server-versions-dir ()
+  "Return the directory with a subdirectory per installed eca version."
+  (f-join (f-parent eca-server-install-path) "versions"))
+
+(defun eca-process--server-path (version)
+  "Return where the eca server binary of VERSION gets installed.
+In its own directory, so that installing another version never moves
+nor deletes the binary that servers of this one run."
+  (f-join (eca-process--server-versions-dir) version
+          (f-filename eca-server-install-path)))
+
+(defun eca-process--link-target (link)
+  "Return the file the symbolic LINK points to, or nil if not a link."
+  (when-let* ((target (file-symlink-p link)))
+    (expand-file-name target (file-name-directory link))))
+
+(defun eca-process--installed-server-path ()
+  "Return the path of the installed eca server binary, or nil.
+That of the version in `eca-server-version-file-path', else the one
+at `eca-server-install-path', where servers got installed before each
+version had its own directory."
+  (let ((binary (-some-> (eca-process--get-current-server-version)
+                  (eca-process--server-path))))
+    (cond
+     ((and binary (f-exists? binary)) binary)
+     ((f-exists? eca-server-install-path)
+      (or (eca-process--link-target eca-server-install-path)
+          eca-server-install-path)))))
+
+(defun eca-process--running-commands ()
+  "Return the command lines of the running processes.
+Those this Emacs started, and the others the system tells, as on
+GNU/Linux and macOS but not MS-Windows, which refuses to delete a
+running binary anyway."
+  ;; A remote `default-directory' would list the remote processes.
+  (let ((default-directory temporary-file-directory))
+    (append
+     (delq nil (mapcar (lambda (process)
+                         (let ((command (process-command process)))
+                           (when (and (consp command)
+                                      (process-live-p process))
+                             (string-join command " "))))
+                       (process-list)))
+     (delq nil (mapcar (lambda (pid)
+                         (alist-get 'args
+                                    (ignore-errors (process-attributes pid))))
+                       (ignore-errors (list-system-processes)))))))
+
+(defun eca-process--runs-p (commands path)
+  "Non-nil when one of COMMANDS runs PATH, a file or a directory name.
+Matches PATH as written, as its true name, and escaped as GNU/Linux
+writes the arguments of processes, whitespace and backslashes after a
+backslash.  Matching more than needed only keeps a binary longer."
+  (let* ((true (file-truename path))
+         (names (delete-dups
+                 (list path (if (directory-name-p path)
+                                (file-name-as-directory true)
+                              true))))
+         (names (delete-dups
+                 (append names
+                         (mapcar (lambda (name)
+                                   (replace-regexp-in-string
+                                    "[[:space:]\\]" "\\\\\\&" name))
+                                 names)))))
+    (seq-some (lambda (command)
+                (seq-some (lambda (name) (string-search name command))
+                          names))
+              commands)))
+
+(defun eca-process--same-file-p (file other)
+  "Non-nil when FILE and OTHER are the same file, as linked files are."
+  (let ((attrs (file-attributes (file-truename file)))
+        (other-attrs (file-attributes (file-truename other))))
+    (and attrs other-attrs
+         (equal (file-attribute-inode-number attrs)
+                (file-attribute-inode-number other-attrs))
+         (equal (file-attribute-device-number attrs)
+                (file-attribute-device-number other-attrs)))))
+
+(defun eca-process--link-server (binary commands)
+  "Point `eca-server-install-path' at BINARY, when it can.
+A symbolic link, else a hard link, so that what runs that path still
+runs the installed server.  Keeps a binary there, as installed before
+each version had its own directory, while one of COMMANDS runs it."
+  (let ((link eca-server-install-path))
+    (unless (and (file-regular-p link)
+                 (not (file-symlink-p link))
+                 (eca-process--runs-p commands link))
+      (let ((temp (make-temp-name (concat link ".link-"))))
+        (condition-case nil
+            (progn
+              (condition-case nil
+                  (make-symbolic-link
+                   (file-relative-name binary (f-parent link)) temp)
+                (file-error (add-name-to-file binary temp)))
+              (rename-file temp link t))
+          (file-error (ignore-errors (delete-file temp))))))))
+
+(defun eca-process--old-version-dirs (current)
+  "Return the directories of the installed versions older than CURRENT.
+Not the newer ones: another Emacs may be installing them."
+  (let ((dir (eca-process--server-versions-dir)))
+    (when (and current (file-directory-p dir))
+      (seq-filter (lambda (version-dir)
+                    (and (file-directory-p version-dir)
+                         (string-version-lessp (f-filename version-dir)
+                                               current)))
+                  (directory-files dir t directory-files-no-dot-files-regexp
+                                   t)))))
+
+(defconst eca-process--stage-prefix ".download-"
+  "Prefix of the directories servers download and extract in.")
+
+(defconst eca-process--stale-download-seconds 3600
+  "Seconds after which the files of a download count as abandoned.")
+
+(defun eca-process--delete-stale-downloads ()
+  "Delete what downloads left behind over an hour ago.
+Their stage directories, and the archive and extraction directory of
+downloads from before each version had its own directory.  Recent ones
+may belong to a download still running in another Emacs."
+  (let* ((dir (f-parent eca-server-install-path))
+         (leftovers (append
+                     (when (file-directory-p dir)
+                       (directory-files
+                        dir t (concat "\\`"
+                                      (regexp-quote eca-process--stage-prefix))
+                        t))
+                     (list (concat eca-server-install-path ".zip")
+                           (concat dir "-temp")))))
+    (dolist (file leftovers)
+      (when-let* ((attrs (file-attributes file)))
+        (when (time-less-p (time-add (file-attribute-modification-time attrs)
+                                     eca-process--stale-download-seconds)
+                           nil)
+          (ignore-errors
+            (if (eq t (file-attribute-type attrs))
+                (delete-directory file t)
+              (delete-file file))))))))
 
 (defun eca-process--find-extracted-binary (temp-dir name)
   "Find extracted binary NAME in TEMP-DIR.
@@ -445,30 +591,78 @@ try alternate name with or without .exe."
                              (concat name ".exe")))))
           (when (f-exists? alt) alt))))))
 
-(defun eca-process--download-and-store-path ()
-  "Return the path of the download and store."
-  (let* ((store-path eca-server-install-path)
-         (download-path (concat store-path ".zip")))
-    `(,download-path . ,store-path)))
-
 (defun eca-process--cleanup-old-server ()
-  "Try to delete any leftover .old server binary from previous update.
-On Windows, running executables can be renamed but not deleted, so we
-clean them up on next startup."
-  (let ((old-path (concat eca-server-install-path ".old")))
-    (when (f-exists? old-path)
-      (condition-case nil
-          (progn
-            (f-delete old-path)
-            (eca-info "Cleaned up old server binary"))
-        (error nil)))))
+  "Delete the eca server binaries no process runs anymore.
+Those of the versions older than the installed one, once it is.
+Each version has its own directory, which stays while a process runs
+its binary: on macOS, a process running a deleted binary can lose
+access to files, see #355.  Also the binary updates left as `.old'
+before each version had its own directory, and stale downloads.
+Points `eca-server-install-path' at the installed version, too.
+
+Lists the processes only when there is something to delete, as it
+takes a tenth of a second, see `eca-process--running-commands'."
+  (let* ((current (eca-process--get-current-server-version))
+         (binary (and current (eca-process--server-path current)))
+         (binary (and binary (f-exists? binary) binary))
+         ;; Never the binaries of the only version installed.
+         (old-dirs (and binary (eca-process--old-version-dirs current)))
+         (legacy-old (concat eca-server-install-path ".old"))
+         (relink (and binary
+                      (not (eca-process--same-file-p eca-server-install-path
+                                                     binary)))))
+    (when (or old-dirs relink (file-exists-p legacy-old))
+      (let ((commands (eca-process--running-commands)))
+        (when relink
+          (eca-process--link-server binary commands))
+        ;; What runs `eca-server-install-path' may run any version.
+        (unless (eca-process--runs-p commands eca-server-install-path)
+          (when (file-exists-p legacy-old)
+            (ignore-errors (delete-file legacy-old)))
+          (let ((linked (eca-process--link-target eca-server-install-path)))
+            (dolist (dir old-dirs)
+              (unless (or (eca-process--runs-p commands
+                                               (file-name-as-directory dir))
+                          (and linked (file-in-directory-p linked dir)))
+                ;; MS-Windows refuses while a process runs it.
+                (ignore-errors (delete-directory dir t))))))))
+    (eca-process--delete-stale-downloads)))
+
+(defvar eca-process--cleanup-timer nil
+  "Idle timer of the pending `eca-process--cleanup-old-server', if any.")
+
+(defun eca-process--schedule-cleanup ()
+  "Run `eca-process--cleanup-old-server' once Emacs is idle.
+Starting and stopping servers, which may leave old versions unused,
+don't have to wait for it to list the processes."
+  (unless (timerp eca-process--cleanup-timer)
+    (setq eca-process--cleanup-timer
+          (run-with-idle-timer
+           1 nil
+           (lambda ()
+             (setq eca-process--cleanup-timer nil)
+             (with-demoted-errors "ECA :: Failed to delete old servers: %S"
+               (eca-process--cleanup-old-server)))))))
 
 (defun eca-process--uninstall-server ()
-  "Remove downloaded server."
-  (-let (((download-path . store-path) (eca-process--download-and-store-path)))
-    (when (f-exists? download-path) (f-delete download-path))
-    (when (f-exists? store-path) (f-delete store-path))
-    (when (f-exists? eca-server-version-file-path) (f-delete eca-server-version-file-path))))
+  "Remove downloaded server.
+Signals an error, removing nothing, while a process runs it: on macOS
+a process running a deleted binary loses access to files."
+  (let ((commands (eca-process--running-commands)))
+    ;; What runs the `.old' binary ran `eca-server-install-path'.
+    (when (or (eca-process--runs-p
+               commands
+               (file-name-as-directory (eca-process--server-versions-dir)))
+              (eca-process--runs-p commands eca-server-install-path))
+      (user-error "ECA servers installed in %s still run, stop them first"
+                  (f-parent eca-server-install-path)))
+    (dolist (file (list (eca-process--server-versions-dir)
+                        eca-server-install-path
+                        (concat eca-server-install-path ".old")
+                        (concat eca-server-install-path ".zip")
+                        eca-server-version-file-path))
+      (when (or (file-exists-p file) (file-symlink-p file))
+        (f-delete file t)))))
 
 (defun eca-process--download-url (version)
   "Return the server download url for VERSION."
@@ -517,72 +711,88 @@ the given VERSION."
   "Download eca server of VERSION calling ON-DOWNLOADED when success.
 On failure calls ON-ERROR with the error when provided (at most
 once, even for errors in async download callbacks), otherwise just
-reports the error."
-  (-let ((url (eca-process--download-url version))
-         ((download-path . store-path) (eca-process--download-and-store-path))
-         (old-path (concat eca-server-install-path ".old"))
-         (temp-extract-dir (concat (f-parent eca-server-install-path) "-temp"))
-         (download-fn (pcase eca-server-download-method
-                        ('url-retrieve #'eca--url-retrieve-download-file)
-                        ('curl #'eca--curl-download-file)
-                        (_ (error (eca-error (format "Unknown download method '%s' for eca-server-download-method" eca-server-download-method))))))
-         (failed nil)
-         (fail-fn nil))
-    (setq fail-fn (lambda (err)
-                    (unless failed
-                      (setq failed t)
+reports the error.  An error of ON-DOWNLOADED gets reported, not
+passed to ON-ERROR, as it's no download error.
+
+VERSION goes in its own directory, see `eca-process--server-path',
+which leaves the binaries of the other versions in place for the
+servers running them.  Downloads and extracts in a directory of its
+own, so that downloads running at once don't mix up their files.
+Keeps VERSION as is when installed already, e.g. by such a download:
+a server may run it."
+  (let* ((url (eca-process--download-url version))
+         (dir (f-parent eca-server-install-path))
+         (stage nil)
+         (done nil)
+         (fail-fn (lambda (err)
+                    (unless done
+                      (setq done t)
+                      (when stage
+                        (ignore-errors (delete-directory stage t)))
                       (if on-error
                           (funcall on-error err)
-                        (eca-error "Failed to download eca server %s" err)))))
+                        (eca-error "Failed to download eca server %s" err))))))
     (condition-case err
-        (progn
-          ;; Clean up any old files from previous updates
-          (eca-process--cleanup-old-server)
-          (when (f-exists? download-path) (f-delete download-path))
-          (when (f-exists? temp-extract-dir) (f-delete temp-extract-dir t))
-          (mkdir (f-parent download-path) t)
-          (eca-info "Downloading eca server from %s to %s..." url download-path)
-          (funcall
-           download-fn
-           :url url
-           :path download-path
-           :on-error fail-fn
-           :on-done (lambda ()
-                      (condition-case err
-                          (progn
-                            (eca-info "Downloaded eca. Checking sha256...")
-                            (eca-process--check-sha256 download-path url version)
-                            (eca-info "Unzipping eca...")
-                            (unless (and eca-unzip-script (funcall eca-unzip-script))
-                              (error "Unable to find `unzip' or `powershell' on the path, please customize `eca-unzip-script'"))
-                            ;; Extract to temp directory first
-                            (mkdir temp-extract-dir t)
-                            (shell-command (format (funcall eca-unzip-script) download-path temp-extract-dir))
-                            (let ((new-binary (eca-process--find-extracted-binary
-                                               temp-extract-dir (f-filename store-path))))
-                              (unless new-binary
-                                (error "Expected binary not found after extraction: %s"
-                                       (f-join temp-extract-dir (f-filename store-path))))
-                              ;; Rename old binary to .old if it exists
-                              ;; On Windows, running executables can be renamed but not deleted
-                              (when (f-exists? store-path)
-                                (when (f-exists? old-path)
-                                  (condition-case nil (f-delete old-path) (error nil)))
-                                (rename-file store-path old-path))
-                              ;; Move new binary into place
-                              (rename-file new-binary store-path))
-                            ;; Clean up temp directory
-                            (when (f-exists? temp-extract-dir)
-                              (condition-case nil (f-delete temp-extract-dir t) (error nil)))
-                            ;; Try to delete old binary (may fail if still in use, that's ok)
-                            (when (f-exists? old-path)
-                              (condition-case nil (f-delete old-path) (error nil)))
-                            (f-write-text version 'utf-8 eca-server-version-file-path)
-                            (set-file-modes store-path #o0700)
-                            (eca-info "Installed eca successfully!")
-                            (funcall on-downloaded))
-                        (error (funcall fail-fn err))))))
+        (let ((download-fn (pcase eca-server-download-method
+                             ('url-retrieve #'eca--url-retrieve-download-file)
+                             ('curl #'eca--curl-download-file)
+                             (_ (error "Unknown download method '%s' for eca-server-download-method"
+                                       eca-server-download-method)))))
+          (mkdir dir t)
+          (setq stage (make-temp-file (f-join dir eca-process--stage-prefix) t))
+          (let ((zip (f-join stage "eca.zip")))
+            (eca-info "Downloading eca server from %s to %s..." url zip)
+            (funcall
+             download-fn
+             :url url
+             :path zip
+             :on-error fail-fn
+             :on-done
+             (lambda ()
+               (if-let* ((err (condition-case err
+                                  (ignore (eca-process--install-server
+                                           zip url version stage))
+                                (error err))))
+                   (funcall fail-fn err)
+                 (setq done t)
+                 (ignore-errors (delete-directory stage t))
+                 ;; Not a download error, and the download functions
+                 ;; would pass it to `fail-fn'.
+                 (condition-case err
+                     (funcall on-downloaded)
+                   (error (eca-error "%s" (error-message-string err)))))))))
       (error (funcall fail-fn err)))))
+
+(defun eca-process--install-server (zip url version stage)
+  "Install eca server VERSION from archive ZIP, downloaded from URL.
+Extracts it in STAGE, on the file system of the installed versions,
+so that it moves to the directory of VERSION in one step: nothing
+ever sees a partial binary there."
+  (eca-info "Downloaded eca. Checking sha256...")
+  (eca-process--check-sha256 zip url version)
+  (eca-info "Unzipping eca...")
+  (unless (and eca-unzip-script (funcall eca-unzip-script))
+    (error "Unable to find `unzip' or `powershell' on the path, please customize `eca-unzip-script'"))
+  (let ((extract-dir (f-join stage "extract"))
+        (binary (eca-process--server-path version)))
+    (mkdir extract-dir t)
+    (shell-command (format (funcall eca-unzip-script) zip extract-dir))
+    (let ((new-binary (eca-process--find-extracted-binary
+                       extract-dir (f-filename binary))))
+      (unless new-binary
+        (error "Expected binary not found after extraction: %s"
+               (f-join extract-dir (f-filename binary))))
+      (set-file-modes new-binary #o0700)
+      (mkdir (f-parent binary) t)
+      ;; Never replace an installed binary: a server may run it.
+      (condition-case nil
+          (rename-file new-binary binary)
+        (file-already-exists
+         (eca-info "eca %s was installed already, keeping it" version))))
+    (f-write-text version 'utf-8 eca-server-version-file-path)
+    (with-demoted-errors "ECA :: Failed to delete old servers: %S"
+      (eca-process--cleanup-old-server))
+    (eca-info "Installed eca successfully!")))
 
 (defun eca-process--server-command ()
   "Return the command to start server."
@@ -599,27 +809,29 @@ reports the error."
       (list :decision 'error-download
             :message "ECA not found on remote host. Install `eca` on the remote PATH or set `eca-custom-command` to the remote binary path. ECA does not auto-install over TRAMP."))
 
-     ((and (not (f-exists? eca-server-install-path))
-           (not (eca-process--get-latest-server-version)))
-      (list :decision 'error-download
-            :message "Could not fetch latest version of eca. Please check your internet connection and try again. You can also download eca manually and set the path via eca-custom-command variable"))
-
-     ((f-exists? eca-server-install-path)
-      (let ((current (eca-process--get-current-server-version))
+     (t
+      (let ((installed (eca-process--installed-server-path))
+            (current (eca-process--get-current-server-version))
             (latest (eca-process--get-latest-server-version)))
-        (if (or (null latest) ;; cannot check for updates, use installed binary.
-                (and current (not (string-version-lessp current latest))))
-            (list :decision 'already-installed
-                  :command (list eca-server-install-path "server"))
-          ;; Outdated, or version file missing (e.g. interrupted
-          ;; update): reinstall to get back to a known version.
-          (list :decision 'download
-                :latest-version latest
-                :command (list eca-server-install-path "server")))))
+        (cond
+         ((and (not installed) (not latest))
+          (list :decision 'error-download
+                :message "Could not fetch latest version of eca. Please check your internet connection and try again. You can also download eca manually and set the path via eca-custom-command variable"))
 
-     (t (list :decision 'download
-              :latest-version (eca-process--get-latest-server-version)
-              :command (list eca-server-install-path "server"))))))
+         ((and installed
+               (or (null latest) ;; cannot check for updates, use installed binary.
+                   (and current (not (string-version-lessp current latest)))))
+          (list :decision 'already-installed
+                :command (list installed "server")))
+
+         ;; Outdated, or version file missing (e.g. interrupted
+         ;; update): install the latest version, to get back to a
+         ;; known one, or start the installed one if that fails.
+         (t (list :decision 'download
+                  :latest-version latest
+                  :command (list (eca-process--server-path latest) "server")
+                  :fallback-command (and installed
+                                         (list installed "server"))))))))))
 
 (defun eca-process--parse-header (s)
   "Parse string S as a ECA (KEY . VAL) header."
@@ -745,10 +957,11 @@ the same for its language servers."
   "Start the eca process for SESSION calling ON-START after.
 Call HANDLE-MSG for new msgs processed."
   (unless (process-live-p (eca--session-process session))
-    ;; Clean up any .old binary from previous updates
-    (eca-process--cleanup-old-server)
+    ;; Delete the old versions no process runs anymore, e.g. since
+    ;; another Emacs stopped its servers.
+    (eca-process--schedule-cleanup)
     (-let* (((result &as &plist :decision decision :command command) (eca-process--server-command))
-            (start-process-fn (lambda ()
+            (start-process-fn (lambda (command)
                                 (let ((command (append command eca-extra-args))
                                       (stderr-buffer (eca-process--stderr-buffer session)))
                                   (when eca-process-wrapper-function
@@ -772,29 +985,32 @@ Call HANDLE-MSG for new msgs processed."
                                                        ;; be another session's.
                                                        (eca-process--close-stderr-buffer stderr-buffer)
                                                        (eca-delete-session session)
+                                                       ;; It may have been the last process
+                                                       ;; running an old version.
+                                                       (eca-process--schedule-cleanup)
                                                        (eca-info "process has exited (%s)" (s-trim exit-str))))
                                          :file-handler t
                                          :noquery t)))
                                 (funcall on-start))))
       (pcase decision
-        ('custom (funcall start-process-fn))
+        ('custom (funcall start-process-fn command))
 
-        ('system (funcall start-process-fn))
+        ('system (funcall start-process-fn command))
 
         ('error-download (user-error (eca-error (plist-get result :message))))
 
-        ('already-installed (funcall start-process-fn))
+        ('already-installed (funcall start-process-fn command))
 
         ('download (eca-process--download-server
-                    (lambda () (funcall start-process-fn))
+                    (lambda () (funcall start-process-fn command))
                     (plist-get result :latest-version)
                     ;; When updating an already installed server, a
                     ;; failed download (e.g. GitHub outage) falls back
                     ;; to starting the installed binary.
-                    (when (f-exists? eca-server-install-path)
+                    (when-let* ((fallback (plist-get result :fallback-command)))
                       (lambda (err)
                         (eca-warn "Failed to download eca server (%s), starting installed version instead" err)
-                        (funcall start-process-fn)))))))))
+                        (funcall start-process-fn fallback)))))))))
 
 (defun eca-process-running-p (session)
   "Return non nil if eca process for SESSION is running."
@@ -804,7 +1020,10 @@ Call HANDLE-MSG for new msgs processed."
 (defun eca-process-stop (session)
   "Stop the eca process for SESSION if running."
   (when session
-    (kill-process (eca--session-process session))
+    ;; It may have exited already, e.g. while waiting for its answer
+    ;; to the shutdown request, and killing it then signals.
+    (when (process-live-p (eca--session-process session))
+      (kill-process (eca--session-process session)))
     (kill-buffer (eca-process--buffer-name session))
     (when-let* ((stderr-buffer
                  (get-buffer (eca-process--stderr-buffer-name session))))
@@ -832,8 +1051,7 @@ version regardless of the buffer this is called from."
                                      default-directory))
               (binary (or (car eca-custom-command)
                           (executable-find "eca" (file-remote-p default-directory))
-                          (and (f-exists? eca-server-install-path)
-                               eca-server-install-path)))
+                          (eca-process--installed-server-path)))
               (output (ignore-errors
                         (string-trim
                          (if (file-remote-p binary)
@@ -860,12 +1078,20 @@ version regardless of the buffer this is called from."
   "Force download the latest eca server.
 Clears `eca-process--releases-cache' and the fetch failure cooldown
 first so the latest version is re-checked against GitHub even within
-a long-running Emacs session."
+a long-running Emacs session.  Installs it again when installed
+already, unless a process runs it."
   (interactive)
   (setq eca-process--releases-cache nil
         eca-process--releases-fetch-failed-at nil)
-  (eca-process--download-server (lambda ())
-                                (eca-process--get-latest-server-version)))
+  (let* ((version (or (eca-process--get-latest-server-version)
+                      (user-error "Could not fetch the latest eca server version")))
+         (dir (file-name-directory (eca-process--server-path version))))
+    (when (file-directory-p dir)
+      (when (eca-process--runs-p (eca-process--running-commands) dir)
+        (user-error "The eca server %s is installed and runs, stop it to reinstall it"
+                    version))
+      (delete-directory dir t))
+    (eca-process--download-server (lambda ()) version)))
 
 ;;;###autoload
 (defun eca-server-check-updates ()
@@ -882,7 +1108,7 @@ whether a newer version is available, or whether the check failed."
     (cond
      ((null latest)
       (eca-warn "Could not check for eca server updates."))
-     ((not (f-exists? eca-server-install-path))
+     ((not (eca-process--installed-server-path))
       (eca-info
        (concat "No eca server installed; latest available is %s. "
                "Run M-x eca-install-server to install.")

@@ -170,7 +170,7 @@ Server / process
 - `eca-server-download-url`: Custom URL to download the ECA server archive.
 - `eca-server-fetch-timeout`: Seconds before a GitHub fetch (release check/download connection) is considered stuck.
 - `eca-server-fetch-retries`: Times curl retries transient GitHub failures before eca falls back to the installed server.
-- `eca-server-install-path`: Path where the downloaded ECA server binary is installed.
+- `eca-server-install-path`: Path of the downloaded ECA server binary. Each version is installed in its own directory, `versions/VERSION/` next to this path, which ECA starts it from and deletes once no process runs it anymore, so updating never deletes the binary of a running server. This path links to the version installed last.
 - `eca-server-version-file-path`: Path to the file storing the downloaded ECA server version.
 - `eca-unzip-script`: Script/command template used to unzip the downloaded ECA server archive.
 - `eca-extra-args`: Extra args to pass to the ECA server, e.g. `("--verbose")` or `("--log-level" "debug")`.

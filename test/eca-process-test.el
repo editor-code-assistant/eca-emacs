@@ -14,6 +14,35 @@
     (when (string-prefix-p "<eca:stderr" (buffer-name buffer))
       (kill-buffer buffer))))
 
+(defmacro eca-process-test--with-install-dir (&rest body)
+  "Run BODY with the eca servers installed in a fresh directory.
+Its name has spaces, which GNU/Linux escapes in command lines."
+  (declare (indent 0) (debug t))
+  `(let* ((eca-process-test--root (make-temp-file "eca process test " t))
+          (eca-server-install-path
+           (expand-file-name "eca/eca" eca-process-test--root))
+          (eca-server-version-file-path
+           (expand-file-name "eca/eca-version" eca-process-test--root)))
+     (make-directory (file-name-directory eca-server-install-path) t)
+     (unwind-protect
+         (progn ,@body)
+       (delete-directory eca-process-test--root t))))
+
+(defun eca-process-test--install (version &optional content)
+  "Make eca VERSION look installed, with CONTENT, returning its binary."
+  (let ((binary (eca-process--server-path version)))
+    (make-directory (file-name-directory binary) t)
+    (write-region (or content version) nil binary nil 'silent)
+    binary))
+
+(defun eca-process-test--set-current (version)
+  "Record VERSION as the installed eca version."
+  (write-region version nil eca-server-version-file-path nil 'silent))
+
+(defun eca-process-test--linux-escape (path)
+  "Return PATH escaped as GNU/Linux writes command lines."
+  (replace-regexp-in-string "[[:space:]\\]" "\\\\\\&" path))
+
 (describe "eca-process--server-command"
   (before-each
     (setq eca-custom-command nil)
@@ -33,62 +62,97 @@
             :to-be 'system))
 
   (describe "with a downloaded server binary"
-    (before-each
-      (spy-on 'f-exists? :and-call-fake
-              (lambda (path) (string= path eca-server-install-path))))
-
-    (it "keeps installed binary when up to date"
-      (spy-on 'eca-process--get-current-server-version :and-return-value "0.2.0")
-      (spy-on 'eca-process--get-latest-server-version :and-return-value "0.2.0")
-      (expect (plist-get (eca-process--server-command) :decision)
-              :to-be 'already-installed))
+    (it "starts the installed version from its own directory"
+      (eca-process-test--with-install-dir
+        (let ((binary (eca-process-test--install "0.2.0")))
+          (eca-process-test--set-current "0.2.0")
+          (spy-on 'eca-process--get-latest-server-version
+                  :and-return-value "0.2.0")
+          (let ((result (eca-process--server-command)))
+            (expect (plist-get result :decision) :to-be 'already-installed)
+            (expect (plist-get result :command)
+                    :to-equal (list binary "server"))))))
 
     (it "keeps installed binary when newer than latest"
-      (spy-on 'eca-process--get-current-server-version :and-return-value "0.3.0")
-      (spy-on 'eca-process--get-latest-server-version :and-return-value "0.2.0")
-      (expect (plist-get (eca-process--server-command) :decision)
-              :to-be 'already-installed))
+      (eca-process-test--with-install-dir
+        (eca-process-test--install "0.3.0")
+        (eca-process-test--set-current "0.3.0")
+        (spy-on 'eca-process--get-latest-server-version
+                :and-return-value "0.2.0")
+        (expect (plist-get (eca-process--server-command) :decision)
+                :to-be 'already-installed)))
 
-    (it "downloads when outdated"
-      (spy-on 'eca-process--get-current-server-version :and-return-value "0.1.0")
-      (spy-on 'eca-process--get-latest-server-version :and-return-value "0.2.0")
-      (let ((result (eca-process--server-command)))
-        (expect (plist-get result :decision) :to-be 'download)
-        (expect (plist-get result :latest-version) :to-equal "0.2.0")))
+    (it "starts a binary installed before versions had a directory"
+      (eca-process-test--with-install-dir
+        (write-region "" nil eca-server-install-path nil 'silent)
+        (eca-process-test--set-current "0.2.0")
+        (spy-on 'eca-process--get-latest-server-version
+                :and-return-value "0.2.0")
+        (let ((result (eca-process--server-command)))
+          (expect (plist-get result :decision) :to-be 'already-installed)
+          (expect (plist-get result :command)
+                  :to-equal (list eca-server-install-path "server")))))
+
+    (it "downloads the latest version to its own directory when outdated"
+      (eca-process-test--with-install-dir
+        (let ((binary (eca-process-test--install "0.1.0")))
+          (eca-process-test--set-current "0.1.0")
+          (spy-on 'eca-process--get-latest-server-version
+                  :and-return-value "0.2.0")
+          (let ((result (eca-process--server-command)))
+            (expect (plist-get result :decision) :to-be 'download)
+            (expect (plist-get result :latest-version) :to-equal "0.2.0")
+            (expect (plist-get result :command)
+                    :to-equal (list (eca-process--server-path "0.2.0")
+                                    "server"))
+            ;; Started if the download fails.
+            (expect (plist-get result :fallback-command)
+                    :to-equal (list binary "server"))))))
 
     (it "downloads when version file is missing (interrupted update)"
-      (spy-on 'eca-process--get-current-server-version :and-return-value nil)
-      (spy-on 'eca-process--get-latest-server-version :and-return-value "0.2.0")
-      (let ((result (eca-process--server-command)))
-        (expect (plist-get result :decision) :to-be 'download)
-        (expect (plist-get result :latest-version) :to-equal "0.2.0")))
+      (eca-process-test--with-install-dir
+        (write-region "" nil eca-server-install-path nil 'silent)
+        (spy-on 'eca-process--get-latest-server-version
+                :and-return-value "0.2.0")
+        (let ((result (eca-process--server-command)))
+          (expect (plist-get result :decision) :to-be 'download)
+          (expect (plist-get result :latest-version) :to-equal "0.2.0")
+          (expect (plist-get result :fallback-command)
+                  :to-equal (list eca-server-install-path "server")))))
 
     (it "keeps installed binary when latest version cannot be fetched"
-      (spy-on 'eca-process--get-current-server-version :and-return-value "0.1.0")
-      (spy-on 'eca-process--get-latest-server-version :and-return-value nil)
-      (expect (plist-get (eca-process--server-command) :decision)
-              :to-be 'already-installed))
+      (eca-process-test--with-install-dir
+        (let ((binary (eca-process-test--install "0.1.0")))
+          (eca-process-test--set-current "0.1.0")
+          (spy-on 'eca-process--get-latest-server-version
+                  :and-return-value nil)
+          (let ((result (eca-process--server-command)))
+            (expect (plist-get result :decision) :to-be 'already-installed)
+            (expect (plist-get result :command)
+                    :to-equal (list binary "server"))))))
 
     (it "keeps installed binary when both versions are unknown"
-      (spy-on 'eca-process--get-current-server-version :and-return-value nil)
-      (spy-on 'eca-process--get-latest-server-version :and-return-value nil)
-      (expect (plist-get (eca-process--server-command) :decision)
-              :to-be 'already-installed)))
+      (eca-process-test--with-install-dir
+        (write-region "" nil eca-server-install-path nil 'silent)
+        (spy-on 'eca-process--get-latest-server-version :and-return-value nil)
+        (expect (plist-get (eca-process--server-command) :decision)
+                :to-be 'already-installed))))
 
   (describe "without a downloaded server binary"
-    (before-each
-      (spy-on 'f-exists? :and-return-value nil))
-
     (it "errors when latest version cannot be fetched"
-      (spy-on 'eca-process--get-latest-server-version :and-return-value nil)
-      (expect (plist-get (eca-process--server-command) :decision)
-              :to-be 'error-download))
+      (eca-process-test--with-install-dir
+        (spy-on 'eca-process--get-latest-server-version :and-return-value nil)
+        (expect (plist-get (eca-process--server-command) :decision)
+                :to-be 'error-download)))
 
-    (it "downloads the latest version"
-      (spy-on 'eca-process--get-latest-server-version :and-return-value "0.2.0")
-      (let ((result (eca-process--server-command)))
-        (expect (plist-get result :decision) :to-be 'download)
-        (expect (plist-get result :latest-version) :to-equal "0.2.0")))))
+    (it "downloads the latest version, with nothing to fall back to"
+      (eca-process-test--with-install-dir
+        (spy-on 'eca-process--get-latest-server-version
+                :and-return-value "0.2.0")
+        (let ((result (eca-process--server-command)))
+          (expect (plist-get result :decision) :to-be 'download)
+          (expect (plist-get result :latest-version) :to-equal "0.2.0")
+          (expect (plist-get result :fallback-command) :to-be nil))))))
 
 (describe "eca--curl-download-string"
   (before-each
@@ -157,66 +221,160 @@
     (expect eca-process--releases-cache :to-be nil)
     (expect 'eca-warn :to-have-been-called)))
 
+(defun eca-process-test--fake-download (&rest args)
+  "Write a dummy archive to the :path of ARGS, then call its :on-done."
+  (write-region "zip" nil (plist-get args :path) nil 'silent)
+  (funcall (plist-get args :on-done)))
+
+(defun eca-process-test--fake-unzip (content)
+  "Return a fake `shell-command' extracting an eca binary with CONTENT.
+For the commands of `eca-process-test--unzip-script'."
+  (lambda (command &rest _)
+    (let ((dest (nth 2 (split-string command "\n"))))
+      (make-directory dest t)
+      (write-region content nil (expand-file-name "eca" dest) nil 'silent))
+    0))
+
+(defun eca-process-test--unzip-script ()
+  "Return a template of unzip command, for `eca-unzip-script'."
+  "fake-unzip\n%s\n%s")
+
+(defun eca-process-test--stages ()
+  "Return the stage directories of the downloads."
+  (directory-files (file-name-directory eca-server-install-path) nil
+                   "\\`\\.download-"))
+
 (describe "eca-process--download-server"
   (before-each
     (spy-on 'eca-info)
     (spy-on 'eca-error)
+    (spy-on 'eca-process--check-sha256)
     (spy-on 'eca-process--cleanup-old-server)
-    (spy-on 'f-exists? :and-return-value nil)
-    (spy-on 'mkdir)
     (spy-on 'eca-process--download-url
             :and-return-value "https://example.com/eca.zip"))
 
+  (it "installs the version in its own directory, leaving the others"
+    (eca-process-test--with-install-dir
+      (let ((eca-server-download-method 'curl)
+            (eca-unzip-script #'eca-process-test--unzip-script)
+            (old (eca-process-test--install "0.1.0" "old"))
+            (downloaded nil))
+        (eca-process-test--set-current "0.1.0")
+        (spy-on 'eca--curl-download-file
+                :and-call-fake #'eca-process-test--fake-download)
+        (spy-on 'shell-command
+                :and-call-fake (eca-process-test--fake-unzip "new"))
+        (eca-process--download-server (lambda () (setq downloaded t)) "0.2.0")
+        (expect downloaded :to-be t)
+        (expect (f-read (eca-process--server-path "0.2.0")) :to-equal "new")
+        (expect (file-executable-p (eca-process--server-path "0.2.0"))
+                :to-be-truthy)
+        (expect (f-read old) :to-equal "old")
+        (expect (eca-process--get-current-server-version) :to-equal "0.2.0")
+        (expect 'eca-process--cleanup-old-server :to-have-been-called)
+        (expect (eca-process-test--stages) :to-be nil))))
+
+  (it "keeps a version installed already, as a server may run it"
+    (eca-process-test--with-install-dir
+      (let ((eca-server-download-method 'curl)
+            (eca-unzip-script #'eca-process-test--unzip-script)
+            (binary (eca-process-test--install "0.2.0" "running"))
+            (downloaded nil))
+        (spy-on 'eca--curl-download-file
+                :and-call-fake #'eca-process-test--fake-download)
+        (spy-on 'shell-command
+                :and-call-fake (eca-process-test--fake-unzip "new"))
+        (eca-process--download-server (lambda () (setq downloaded t)) "0.2.0")
+        (expect downloaded :to-be t)
+        (expect (f-read binary) :to-equal "running")
+        (expect (eca-process--get-current-server-version) :to-equal "0.2.0")
+        (expect (eca-process-test--stages) :to-be nil))))
+
   (it "calls on-error instead of signaling when the download fails"
-    (let ((eca-server-download-method 'curl)
-          (on-error-err nil)
-          (downloaded nil))
-      (spy-on 'eca--curl-download-file
-              :and-call-fake (lambda (&rest _) (error "Boom")))
-      (eca-process--download-server (lambda () (setq downloaded t))
-                                    "0.2.0"
-                                    (lambda (err) (setq on-error-err err)))
-      (expect downloaded :to-be nil)
-      (expect on-error-err :not :to-be nil)))
+    (eca-process-test--with-install-dir
+      (let ((eca-server-download-method 'curl)
+            (on-error-err nil)
+            (downloaded nil))
+        (spy-on 'eca--curl-download-file
+                :and-call-fake (lambda (&rest _) (error "Boom")))
+        (eca-process--download-server (lambda () (setq downloaded t))
+                                      "0.2.0"
+                                      (lambda (err) (setq on-error-err err)))
+        (expect downloaded :to-be nil)
+        (expect on-error-err :to-equal '(error "Boom"))
+        (expect (eca-process-test--stages) :to-be nil)
+        (expect (eca-process--get-current-server-version) :to-be nil))))
 
   (it "reports the error when no on-error is given"
-    (let ((eca-server-download-method 'curl))
-      (spy-on 'eca--curl-download-file
-              :and-call-fake (lambda (&rest _) (error "Boom")))
-      (eca-process--download-server (lambda ()) "0.2.0")
-      (expect 'eca-error :to-have-been-called))))
+    (eca-process-test--with-install-dir
+      (let ((eca-server-download-method 'curl))
+        (spy-on 'eca--curl-download-file
+                :and-call-fake (lambda (&rest _) (error "Boom")))
+        (eca-process--download-server (lambda ()) "0.2.0")
+        (expect 'eca-error :to-have-been-called))))
+
+  (it "reports an error starting the server, not as a download error"
+    (eca-process-test--with-install-dir
+      (let ((eca-server-download-method 'curl)
+            (eca-unzip-script #'eca-process-test--unzip-script)
+            (on-error-err nil))
+        (spy-on 'eca--curl-download-file
+                :and-call-fake #'eca-process-test--fake-download)
+        (spy-on 'shell-command
+                :and-call-fake (eca-process-test--fake-unzip "new"))
+        (eca-process--download-server (lambda () (error "Cannot start"))
+                                      "0.2.0"
+                                      (lambda (err) (setq on-error-err err)))
+        (expect on-error-err :to-be nil)
+        (expect 'eca-error :to-have-been-called-with "%s" "Cannot start")))))
 
 (describe "eca-process-start"
+  (before-each
+    (spy-on 'eca-process--schedule-cleanup))
+
   (it "falls back to the installed server when the update download fails"
     (let ((session (make-eca--session))
           (started nil))
       (spy-on 'eca-info)
       (spy-on 'eca-warn)
-      (spy-on 'eca-process--cleanup-old-server)
-      (spy-on 'f-exists? :and-return-value t)
       (spy-on 'eca-process--server-command
               :and-return-value (list :decision 'download
                                       :latest-version "9.9.9"
-                                      :command (list "eca" "server")))
+                                      :command (list "new-eca" "server")
+                                      :fallback-command
+                                      (list "installed-eca" "server")))
       (spy-on 'eca-process--download-server
               :and-call-fake (lambda (_on-done _version on-error)
                                (funcall on-error "github down")))
       (spy-on 'make-process :and-return-value 'fake-process)
       (eca-process-start session (lambda () (setq started t)) #'ignore)
-      (expect 'make-process :to-have-been-called)
+      (expect (plist-get (spy-calls-args-for 'make-process 0) :command)
+              :to-equal '("installed-eca" "server"))
       (expect 'eca-warn :to-have-been-called)
       (expect started :to-be t)))
+
+  (it "reports a failed download when nothing is installed"
+    (let ((session (make-eca--session)))
+      (spy-on 'eca-info)
+      (spy-on 'eca-process--server-command
+              :and-return-value (list :decision 'download
+                                      :latest-version "9.9.9"
+                                      :command (list "new-eca" "server")))
+      (spy-on 'eca-process--download-server)
+      (eca-process-start session #'ignore #'ignore)
+      (expect (nth 2 (spy-calls-args-for 'eca-process--download-server 0))
+              :to-be nil)))
 
   (it "starts the server through eca-process--make-process"
     (let ((session (make-eca--session)))
       (spy-on 'eca-info)
-      (spy-on 'eca-process--cleanup-old-server)
       (spy-on 'eca-process--server-command
               :and-return-value (list :decision 'custom
                                       :command (list "eca" "server")))
       (spy-on 'eca-process--make-process :and-return-value 'fake-process)
       (eca-process-start session #'ignore #'ignore)
       (expect (eca--session-process session) :to-be 'fake-process)
+      (expect 'eca-process--schedule-cleanup :to-have-been-called)
       (let ((args (spy-calls-args-for 'eca-process--make-process 0)))
         (expect (plist-get args :command) :to-equal '("eca" "server"))
         (expect (plist-get args :file-handler) :to-be t))))
@@ -225,7 +383,6 @@
     (before-each
       (spy-on 'eca-info)
       (spy-on 'eca-delete-session)
-      (spy-on 'eca-process--cleanup-old-server)
       (spy-on 'eca-process--server-command
               :and-return-value (list :decision 'custom
                                       :command (list "eca" "server")))
@@ -246,6 +403,15 @@
                   :to-equal "<eca:stderr[unknown]:2>:closed")
           (expect (buffer-live-p older) :to-be nil)
           (expect 'eca-delete-session :to-have-been-called-with session))))
+
+    (it "schedules deleting the old versions it may have been the last to run"
+      (let ((session (make-eca--session :id 1)))
+        (eca-process-start session #'ignore #'ignore)
+        (spy-calls-reset 'eca-process--schedule-cleanup)
+        (funcall (plist-get (spy-calls-args-for 'eca-process--make-process 0)
+                            :sentinel)
+                 'fake-process "finished\n")
+        (expect 'eca-process--schedule-cleanup :to-have-been-called)))
 
     (it "leaves alone a later stderr buffer with the same name"
       (let ((session (make-eca--session :id 1)))
@@ -367,13 +533,27 @@
            (stderr (eca-process--stderr-buffer session)))
       (eca-process--close-stderr-buffer older)
       (get-buffer-create (eca-process--buffer-name session))
+      (spy-on 'process-live-p :and-return-value t)
       (spy-on 'kill-process)
       (eca-process-stop session)
       (expect 'kill-process :to-have-been-called-with 'fake-process)
       (expect (get-buffer (eca-process--buffer-name session)) :to-be nil)
       (expect (buffer-live-p older) :to-be nil)
       (expect (buffer-name stderr)
-              :to-equal "<eca:stderr[unknown]:2>:closed"))))
+              :to-equal "<eca:stderr[unknown]:2>:closed")))
+
+  (it "cleans up a process that exited already, which can't be killed"
+    (let* ((session (make-eca--session :id 1 :process 'fake-process))
+           (stderr (eca-process--stderr-buffer session)))
+      (get-buffer-create (eca-process--buffer-name session))
+      (spy-on 'process-live-p :and-return-value nil)
+      (spy-on 'kill-process :and-call-fake
+              (lambda (&rest _) (error "Process eca is not active")))
+      (eca-process-stop session)
+      (expect 'kill-process :not :to-have-been-called)
+      (expect (get-buffer (eca-process--buffer-name session)) :to-be nil)
+      (expect (buffer-name stderr)
+              :to-equal "<eca:stderr[unknown]:1>:closed"))))
 
 (describe "eca-process--make-process"
   (before-all
@@ -455,6 +635,233 @@
     (eca-server-check-updates)
     (expect (car (spy-calls-args-for 'eca-info 0))
             :to-match "up to date")))
+
+(describe "eca-process--running-commands"
+  (it "tells the command line of a process this Emacs runs"
+    (let* ((marker (format "eca-process-test-%s" (random 1000000)))
+           (process (make-process
+                     :name "eca-process-test"
+                     :command (list (expand-file-name invocation-name
+                                                      invocation-directory)
+                                    "-Q" "--batch" "--eval"
+                                    (format "(sleep-for 30) ; %s" marker))
+                     :connection-type 'pipe
+                     :noquery t)))
+      (unwind-protect
+          (expect (seq-some (lambda (command) (string-search marker command))
+                            (eca-process--running-commands))
+                  :to-be-truthy)
+        (delete-process process)))))
+
+(describe "eca-process--runs-p"
+  (it "matches a binary under a directory, as macOS writes command lines"
+    (expect (eca-process--runs-p '("/a b/versions/0.1.0/eca server")
+                                 "/a b/versions/0.1.0/")
+            :to-be-truthy))
+
+  (it "matches it escaped as GNU/Linux writes command lines"
+    (expect (eca-process--runs-p '("/a\\ b/versions/0.1.0/eca server")
+                                 "/a b/versions/0.1.0/")
+            :to-be-truthy))
+
+  (it "doesn't match another version starting the same"
+    (expect (eca-process--runs-p '("/a/versions/0.1.01/eca server")
+                                 "/a/versions/0.1.0/")
+            :to-be nil)))
+
+(describe "eca-process--cleanup-old-server"
+  (before-each
+    (spy-on 'eca-process--running-commands :and-return-value nil))
+
+  (it "deletes the older versions no process runs"
+    (eca-process-test--with-install-dir
+      (let ((old (eca-process-test--install "0.1.0"))
+            (binary (eca-process-test--install "0.2.0")))
+        (eca-process-test--set-current "0.2.0")
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p (file-name-directory old)) :to-be nil)
+        (expect (file-exists-p binary) :to-be t))))
+
+  (it "keeps an older version a process runs, as GNU/Linux tells it"
+    (eca-process-test--with-install-dir
+      (let ((old (eca-process-test--install "0.1.0")))
+        (eca-process-test--install "0.2.0")
+        (eca-process-test--set-current "0.2.0")
+        (spy-on 'eca-process--running-commands
+                :and-return-value
+                (list (concat (eca-process-test--linux-escape old) " server")))
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p old) :to-be t))))
+
+  (it "keeps an older version a process runs, as macOS tells it"
+    (eca-process-test--with-install-dir
+      (let ((old (eca-process-test--install "0.1.0")))
+        (eca-process-test--install "0.2.0")
+        (eca-process-test--set-current "0.2.0")
+        (spy-on 'eca-process--running-commands
+                :and-return-value (list (concat old " server")))
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p old) :to-be t))))
+
+  (it "keeps every version while a process runs the install path"
+    (eca-process-test--with-install-dir
+      (let ((old (eca-process-test--install "0.1.0")))
+        (eca-process-test--install "0.2.0")
+        (eca-process-test--set-current "0.2.0")
+        (spy-on 'eca-process--running-commands
+                :and-return-value
+                (list (concat eca-server-install-path " server")))
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p old) :to-be t))))
+
+  (it "keeps the versions newer than the installed one"
+    (eca-process-test--with-install-dir
+      (let ((newer (eca-process-test--install "0.3.0")))
+        (eca-process-test--install "0.2.0")
+        (eca-process-test--set-current "0.2.0")
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p newer) :to-be t))))
+
+  (it "keeps the older versions until the installed one has its binary"
+    (eca-process-test--with-install-dir
+      (let ((old (eca-process-test--install "0.1.0")))
+        (eca-process-test--set-current "0.2.0")
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p old) :to-be t))))
+
+  (it "deletes the .old binary of former updates no process runs"
+    (eca-process-test--with-install-dir
+      (let ((legacy-old (concat eca-server-install-path ".old")))
+        (write-region "" nil legacy-old nil 'silent)
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p legacy-old) :to-be nil))))
+
+  (it "keeps the .old binary while a process runs the install path"
+    (eca-process-test--with-install-dir
+      (let ((legacy-old (concat eca-server-install-path ".old")))
+        (write-region "" nil legacy-old nil 'silent)
+        ;; It ran the install path, before an update renamed it.
+        (spy-on 'eca-process--running-commands
+                :and-return-value
+                (list (concat eca-server-install-path " server")))
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p legacy-old) :to-be t))))
+
+  (it "points the install path at the installed version"
+    (eca-process-test--with-install-dir
+      (let ((binary (eca-process-test--install "0.2.0")))
+        (eca-process-test--set-current "0.2.0")
+        (write-region "legacy" nil eca-server-install-path nil 'silent)
+        (eca-process--cleanup-old-server)
+        (expect (eca-process--same-file-p eca-server-install-path binary)
+                :to-be-truthy)
+        (expect (f-read eca-server-install-path) :to-equal "0.2.0"))))
+
+  (it "keeps a binary at the install path that a process runs"
+    (eca-process-test--with-install-dir
+      (eca-process-test--install "0.2.0")
+      (eca-process-test--set-current "0.2.0")
+      (write-region "legacy" nil eca-server-install-path nil 'silent)
+      (spy-on 'eca-process--running-commands
+              :and-return-value
+              (list (concat eca-server-install-path " server")))
+      (eca-process--cleanup-old-server)
+      (expect (file-symlink-p eca-server-install-path) :to-be nil)
+      (expect (f-read eca-server-install-path) :to-equal "legacy")))
+
+  (it "lists no process when there is nothing to delete"
+    (eca-process-test--with-install-dir
+      (eca-process-test--install "0.2.0")
+      (eca-process-test--set-current "0.2.0")
+      (eca-process--cleanup-old-server)
+      (spy-calls-reset 'eca-process--running-commands)
+      (eca-process--cleanup-old-server)
+      (expect 'eca-process--running-commands :not :to-have-been-called)))
+
+  (it "deletes the files of downloads abandoned over an hour ago"
+    (eca-process-test--with-install-dir
+      (let* ((dir (file-name-directory eca-server-install-path))
+             (stale (expand-file-name ".download-stale" dir))
+             (recent (expand-file-name ".download-recent" dir))
+             (legacy-zip (concat eca-server-install-path ".zip")))
+        (make-directory stale)
+        (make-directory recent)
+        (write-region "" nil legacy-zip nil 'silent)
+        (dolist (file (list stale legacy-zip))
+          (set-file-times file (time-subtract nil 7200)))
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p stale) :to-be nil)
+        (expect (file-exists-p legacy-zip) :to-be nil)
+        (expect (file-exists-p recent) :to-be t)))))
+
+(describe "eca-process--schedule-cleanup"
+  (before-each
+    (setq eca-process--cleanup-timer nil)
+    (spy-on 'eca-process--cleanup-old-server)
+    (spy-on 'run-with-idle-timer
+            :and-call-fake (lambda (&rest _) (timer-create))))
+
+  (after-each
+    (setq eca-process--cleanup-timer nil))
+
+  (it "cleans up once idle, once for the requests until then"
+    (eca-process--schedule-cleanup)
+    (eca-process--schedule-cleanup)
+    (expect (spy-calls-count 'run-with-idle-timer) :to-equal 1)
+    (funcall (nth 2 (spy-calls-args-for 'run-with-idle-timer 0)))
+    (expect 'eca-process--cleanup-old-server :to-have-been-called)
+    (eca-process--schedule-cleanup)
+    (expect (spy-calls-count 'run-with-idle-timer) :to-equal 2)))
+
+(describe "eca-process--uninstall-server"
+  (it "removes the versions, the link, former files and the version file"
+    (eca-process-test--with-install-dir
+      (spy-on 'eca-process--running-commands :and-return-value nil)
+      (let ((binary (eca-process-test--install "0.2.0")))
+        (eca-process-test--set-current "0.2.0")
+        (eca-process--link-server binary nil)
+        (write-region "" nil (concat eca-server-install-path ".old") nil 'silent)
+        (eca-process--uninstall-server)
+        (expect (file-exists-p (eca-process--server-versions-dir)) :to-be nil)
+        (expect (or (file-exists-p eca-server-install-path)
+                    (file-symlink-p eca-server-install-path))
+                :to-be nil)
+        (expect (file-exists-p (concat eca-server-install-path ".old"))
+                :to-be nil)
+        (expect (file-exists-p eca-server-version-file-path) :to-be nil))))
+
+  (it "removes nothing while a process runs one of its binaries"
+    (eca-process-test--with-install-dir
+      (let ((binary (eca-process-test--install "0.2.0")))
+        (eca-process-test--set-current "0.2.0")
+        (spy-on 'eca-process--running-commands
+                :and-return-value (list (concat binary " server")))
+        (expect (eca-process--uninstall-server) :to-throw 'user-error)
+        (expect (file-exists-p binary) :to-be t)
+        (expect (file-exists-p eca-server-version-file-path) :to-be t)))))
+
+(describe "eca-install-server"
+  (before-each
+    (spy-on 'eca-process--download-server)
+    (spy-on 'eca-process--get-latest-server-version :and-return-value "0.2.0"))
+
+  (it "installs again a version no process runs"
+    (eca-process-test--with-install-dir
+      (spy-on 'eca-process--running-commands :and-return-value nil)
+      (let ((binary (eca-process-test--install "0.2.0")))
+        (eca-install-server)
+        (expect (file-exists-p binary) :to-be nil)
+        (expect (nth 1 (spy-calls-args-for 'eca-process--download-server 0))
+                :to-equal "0.2.0"))))
+
+  (it "refuses to install again a version a process runs"
+    (eca-process-test--with-install-dir
+      (let ((binary (eca-process-test--install "0.2.0")))
+        (spy-on 'eca-process--running-commands
+                :and-return-value (list (concat binary " server")))
+        (expect (eca-install-server) :to-throw 'user-error)
+        (expect (file-exists-p binary) :to-be t)
+        (expect 'eca-process--download-server :not :to-have-been-called)))))
 
 (provide 'eca-process-test)
 ;;; eca-process-test.el ends here
