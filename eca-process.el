@@ -89,7 +89,8 @@ binary if available."
 Each downloaded version gets its own directory, `versions/VERSION/'
 next to this path, which ECA starts it from and deletes once no
 process runs it anymore.  This path then links to the binary of the
-version installed last, where the file system allows it."
+version installed last, where the file system allows it, except on
+MS-Windows."
   :risky t
   :type 'file
   :group 'eca)
@@ -523,15 +524,23 @@ backslash.  Matching more than needed only keeps a binary longer."
          (equal (file-attribute-device-number attrs)
                 (file-attribute-device-number other-attrs)))))
 
+(defun eca-process--link-server-p ()
+  "Non-nil when `eca-server-install-path' links to the installed version.
+Not on MS-Windows, where renaming a symbolic link moves its target,
+and which refuses to delete a running binary anyway."
+  (not (eq system-type 'windows-nt)))
+
 (defun eca-process--link-server (binary commands)
   "Point `eca-server-install-path' at BINARY, when it can.
 A symbolic link, else a hard link, so that what runs that path still
 runs the installed server.  Keeps a binary there, as installed before
-each version had its own directory, while one of COMMANDS runs it."
+each version had its own directory, while one of COMMANDS runs it.
+Does nothing unless `eca-process--link-server-p'."
   (let ((link eca-server-install-path))
-    (unless (and (file-regular-p link)
-                 (not (file-symlink-p link))
-                 (eca-process--runs-p commands link))
+    (unless (or (not (eca-process--link-server-p))
+                (and (file-regular-p link)
+                     (not (file-symlink-p link))
+                     (eca-process--runs-p commands link)))
       (let ((temp (make-temp-name (concat link ".link-"))))
         (condition-case nil
             (progn
@@ -617,6 +626,7 @@ takes a tenth of a second, see `eca-process--running-commands'."
          (old-dirs (and binary (eca-process--old-version-dirs current)))
          (legacy-old (concat eca-server-install-path ".old"))
          (relink (and binary
+                      (eca-process--link-server-p)
                       (not (eca-process--same-file-p eca-server-install-path
                                                      binary)))))
     (when (or old-dirs relink (file-exists-p legacy-old))

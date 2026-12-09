@@ -267,8 +267,10 @@ For the commands of `eca-process-test--unzip-script'."
         (eca-process--download-server (lambda () (setq downloaded t)) "0.2.0")
         (expect downloaded :to-be t)
         (expect (f-read (eca-process--server-path "0.2.0")) :to-equal "new")
-        (expect (file-executable-p (eca-process--server-path "0.2.0"))
-                :to-be-truthy)
+        ;; MS-Windows tells executables by their extension.
+        (unless (eq system-type 'windows-nt)
+          (expect (file-executable-p (eca-process--server-path "0.2.0"))
+                  :to-be-truthy))
         (expect (f-read old) :to-equal "old")
         (expect (eca-process--get-current-server-version) :to-equal "0.2.0")
         (expect 'eca-process--cleanup-old-server :to-have-been-called)
@@ -788,6 +790,7 @@ For the commands of `eca-process-test--unzip-script'."
         (expect (file-exists-p legacy-old) :to-be t))))
 
   (it "points the install path at the installed version"
+    (assume (eca-process--link-server-p) "No link on MS-Windows")
     (eca-process-test--with-install-dir
       (let ((binary (eca-process-test--install "0.2.0")))
         (eca-process-test--set-current "0.2.0")
@@ -796,6 +799,24 @@ For the commands of `eca-process-test--unzip-script'."
         (expect (eca-process--same-file-p eca-server-install-path binary)
                 :to-be-truthy)
         (expect (f-read eca-server-install-path) :to-equal "0.2.0"))))
+
+  (it "leaves the install path and the installed version alone without links"
+    ;; As on MS-Windows, where renaming the temporary link moved the
+    ;; binary it pointed to over the install path.
+    (spy-on 'eca-process--link-server-p :and-return-value nil)
+    (eca-process-test--with-install-dir
+      (let ((old (eca-process-test--install "0.1.0"))
+            (binary (eca-process-test--install "0.2.0")))
+        (eca-process-test--set-current "0.2.0")
+        (write-region "legacy" nil eca-server-install-path nil 'silent)
+        (eca-process--cleanup-old-server)
+        (expect (file-exists-p (file-name-directory old)) :to-be nil)
+        (expect (f-read binary) :to-equal "0.2.0")
+        (expect (f-read eca-server-install-path) :to-equal "legacy")
+        (expect (file-symlink-p eca-server-install-path) :to-be nil)
+        (spy-calls-reset 'eca-process--running-commands)
+        (eca-process--cleanup-old-server)
+        (expect 'eca-process--running-commands :not :to-have-been-called))))
 
   (it "keeps a binary at the install path that a process runs"
     (eca-process-test--with-install-dir
