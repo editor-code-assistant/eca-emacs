@@ -6387,13 +6387,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
          ;; Prefix of the approval lines under the label of a tool call
          ;; waiting for it, their bar like the one of the label.
          (tool-call-next-line-spacing
-          (if eca-chat-expandable-block-arrows
-              (make-string (1+ (length eca-chat-expandable-block-open-symbol)) ?\s)
-            (concat (eca-chat--expandable-parent-prefix parent-tool-call-id)
-                    (eca-chat--expandable-line-prefix
-                     (if (equal "subagent" (plist-get (plist-get content :details) :type))
-                         'eca-chat-subagent-tool-call-bar-face
-                       'eca-chat-tool-call-pending-face)))))
+          (eca-chat--expandable-label-next-line-prefix
+           parent-tool-call-id
+           (if (equal "subagent" (plist-get (plist-get content :details) :type))
+               'eca-chat-subagent-tool-call-bar-face
+             'eca-chat-tool-call-pending-face)))
          ;; Whether the user acted on this approval from within its
          ;; block; checked now, before rendering drops the buttons.
          (approval-acted-on? (and (member content-type '("toolCallRunning" "toolCalled"
@@ -7487,8 +7485,12 @@ or cancels."
                   (progn
                     (eca-chat--update-expandable-content
                      tool-call-id
-                     (propertize (concat "Q: " text)
-                                 'font-lock-face 'eca-chat-question-face)
+                     (eca-chat--question-label
+                      text
+                      (eca-chat--expandable-label-next-line-prefix
+                       (-some-> (eca-chat--get-expandable-content tool-call-id)
+                         (overlay-get 'eca-chat--expandable-content-parent-id))
+                       'eca-chat-question-face))
                      (eca-chat--build-question-options-content question))
                     (eca-chat--expandable-content-toggle tool-call-id t nil))
                 (plist-put question :block-ov
@@ -7502,6 +7504,23 @@ or cancels."
               (eca-chat--notify-status-changed session)))
           :async)
       (list :answer nil :cancelled t))))
+
+(defun eca-chat--question-label (text &optional prefix)
+  "Return the label showing question TEXT, a Markdown string.
+Only its `Q:' marker gets `eca-chat-question-face', which also colors
+the bar of its block.  TEXT keeps no face of its own, so the chat
+fontifies it as Markdown like the messages of the assistant.
+PREFIX starts the lines of TEXT after the first, and its wrapped
+lines, keeping them in the block."
+  (let* ((marker (propertize "Q:" 'font-lock-face 'eca-chat-question-face))
+         (label (concat marker " " text)))
+    (when prefix
+      ;; The marker starts the first line, which gets the icon of the
+      ;; block as `line-prefix'.
+      (put-text-property (length marker) (length label)
+                         'line-prefix prefix label)
+      (put-text-property 0 (length label) 'wrap-prefix prefix label))
+    label))
 
 (defun eca-chat--normalize-question-option (opt)
   "Return a cons (LABEL . DESCRIPTION) for question OPT.
@@ -7554,8 +7573,7 @@ Used as fallback when no toolCallId is available."
     (goto-char (eca-chat--content-insertion-point))
     (eca-chat--insert
      (concat "\n"
-             (propertize (concat "Q: " (plist-get question :question))
-                         'font-lock-face 'eca-chat-question-face)
+             (eca-chat--question-label (plist-get question :question))
              "\n"))
     (let ((block-start (point))
           (options (plist-get question :options)))
