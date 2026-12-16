@@ -2619,12 +2619,15 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
     (eca-chat--insert "\n")))
 
 (defun eca-chat--key-pressed-queue ()
-  "Queue the current prompt to be sent after the running prompt finishes."
+  "Queue the current prompt to be sent after the running prompt finishes.
+Commands the client runs itself, like /resume, run right away instead,
+see `eca-chat--run-client-command'."
   (interactive)
   (eca-chat--allow-write
    (let ((prompt (or (eca-chat--prompt-content) "")))
      (when (and (not (string-empty-p prompt))
-                eca-chat--chat-loading)
+                eca-chat--chat-loading
+                (not (eca-chat--run-client-command prompt)))
        (eca-chat--queue-prompt prompt)))))
 
 (defmacro eca-chat--cached-overlay (cache-var prop)
@@ -3210,37 +3213,61 @@ without finalizing it)."
       (append (nreverse contexts)
               (eca-chat--raw-prompt-contexts)))))
 
+(defconst eca-chat--resume-command-regexp
+  "\\`/resume\\(?:[[:blank:]]+\\(.+\\)\\)?\\'"
+  "Match the /resume command, which the client runs itself.
+Group 1 is the text typed after it, if any.")
+
+(defun eca-chat--run-client-command (prompt)
+  "Run PROMPT when it's a command the client runs itself, like /resume.
+Return non-nil when it was one: the prompt is then cleared and kept
+in the prompt history, like a sent one, but not sent to the server.
+/resume opens the picker of `eca-chat-resume', as the resume link of
+new chats does, the text after it filtering the chats."
+  (when (stringp prompt)
+    (let ((prompt (string-trim (substring-no-properties prompt))))
+      (when (string-match eca-chat--resume-command-regexp prompt)
+        (let ((query (match-string 1 prompt)))
+          (add-to-list 'eca-chat--history prompt)
+          (setq eca-chat--history-index -1)
+          (eca-chat--set-prompt "")
+          (eca-chat-resume query)
+          t)))))
+
 (defun eca-chat--send-prompt (session prompt)
-  "Send PROMPT to server for SESSION."
+  "Send PROMPT to server for SESSION.
+Commands the client runs itself, like /resume, run instead, see
+`eca-chat--run-client-command'."
   (when eca-chat--closed
     (user-error (eca-error "This chat is closed")))
-  (let* ((prompt-contexts (eca-chat--extract-contexts-from-prompt))
-         (refined-contexts (->> (append eca-chat--context prompt-contexts)
-                                (-map #'eca-chat--refine-context)
-                                (-keep #'eca-chat--materialize-context))))
-    (when eca-chat--welcome-shown (eca-chat--clear))
-    (add-to-list 'eca-chat--history prompt)
-    (setq eca-chat--history-index -1)
-    (eca-chat--set-prompt "")
-    (eca-chat--set-chat-loading session t)
-    (eca-api-request-async
-     session
-     :method "chat/prompt"
-     :params (append (list :message (eca-chat--normalize-prompt prompt)
-                           :request-id (cl-incf eca-chat--last-request-id)
-                           :chatId eca-chat--id
-                           :model (eca-chat--model)
-                           :agent (eca-chat--agent)
-                           :contexts (vconcat refined-contexts))
-                     (when-let* ((variant (eca-chat--variant)))
-                       (list :variant variant))
-                     (when (eca-chat--trust)
-                       (list :trust t)))
-     ;; The chat-id is already set buffer-locally at chat creation
-     ;; time, so the prompt response carries no information we need
-     ;; to act on.  Pass `#'ignore' (rather than nil) so the response
-     ;; dispatcher still removes the pending-handler entry.
-     :success-callback #'ignore)))
+  (unless (eca-chat--run-client-command prompt)
+    (let* ((prompt-contexts (eca-chat--extract-contexts-from-prompt))
+           (refined-contexts (->> (append eca-chat--context prompt-contexts)
+                                  (-map #'eca-chat--refine-context)
+                                  (-keep #'eca-chat--materialize-context))))
+      (when eca-chat--welcome-shown (eca-chat--clear))
+      (add-to-list 'eca-chat--history prompt)
+      (setq eca-chat--history-index -1)
+      (eca-chat--set-prompt "")
+      (eca-chat--set-chat-loading session t)
+      (eca-api-request-async
+       session
+       :method "chat/prompt"
+       :params (append (list :message (eca-chat--normalize-prompt prompt)
+                             :request-id (cl-incf eca-chat--last-request-id)
+                             :chatId eca-chat--id
+                             :model (eca-chat--model)
+                             :agent (eca-chat--agent)
+                             :contexts (vconcat refined-contexts))
+                       (when-let* ((variant (eca-chat--variant)))
+                         (list :variant variant))
+                       (when (eca-chat--trust)
+                         (list :trust t)))
+       ;; The chat-id is already set buffer-locally at chat creation
+       ;; time, so the prompt response carries no information we need
+       ;; to act on.  Pass `#'ignore' (rather than nil) so the response
+       ;; dispatcher still removes the pending-handler entry.
+       :success-callback #'ignore))))
 
 (defun eca-chat--queued-prompt-display-string (text)
   "Return a display string for queued prompt TEXT, truncated to 40 chars."
@@ -3484,6 +3511,10 @@ characters as part of the URL."
 
       ;; pending question — block normal send/steer
       (eca-chat--pending-questions nil)
+
+      ;; commands the client runs itself, like /resume, also while a
+      ;; prompt runs, instead of steering them into it
+      ((eca-chat--run-client-command prompt))
 
       ;; check prompt
       ((and (not (string-empty-p prompt))
@@ -8439,79 +8470,223 @@ FROM-BUFFER is the buffer where the resume command started."
        session from-buffer chat-buffer)
       chat-buffer))))
 
+(defun eca-chat--open-chat-ids (session)
+  "Return the ids of the chats open in SESSION.
+The chats a restart closed, whose buffers it left, don't count."
+  (-keep (lambda (entry)
+           (let ((buffer (cdr entry)))
+             (when (and (buffer-live-p buffer)
+                        (not (buffer-local-value 'eca-chat--closed buffer)))
+               (car entry))))
+         (eca--session-chats session)))
+
+(defun eca-chat--resumable-chats (session chats)
+  "Return the CHATS of a chat/list response SESSION can resume.
+Leaves out the chats open in SESSION, the current one included, and
+those the server can't open: legacy rows that predate chat ids come
+without one, which `chat/open' doesn't find."
+  (let ((open-ids (eca-chat--open-chat-ids session)))
+    (seq-filter (lambda (chat)
+                  (let ((id (plist-get chat :id)))
+                    (and id (not (member id open-ids)))))
+                chats)))
+
+(defun eca-chat--resume-title (chat)
+  "Return the title of CHAT, a chat/list entry, or \"Untitled\"."
+  (let ((title (plist-get chat :title)))
+    (if (and (stringp title) (not (string-blank-p title)))
+        title
+      "Untitled")))
+
+(defun eca-chat--resume-labels (chats)
+  "Return the labels of CHATS, chat/list entries, in the resume picker.
+Their titles, as completion candidates must be unique, those shared
+by several chats followed by the date the chat started, or was last
+active, and by a number if that's not enough."
+  (let ((title-counts (make-hash-table :test 'equal))
+        (used (make-hash-table :test 'equal)))
+    (dolist (chat chats)
+      (cl-incf (gethash (eca-chat--resume-title chat) title-counts 0)))
+    (mapcar
+     (lambda (chat)
+       (let* ((title (eca-chat--resume-title chat))
+              (ms (or (plist-get chat :createdAt) (plist-get chat :updatedAt)))
+              (base (if (and ms (> (gethash title title-counts) 1))
+                        (format "%s (%s)" title
+                                (format-time-string "%Y-%m-%d %H:%M"
+                                                    (/ ms 1000.0)))
+                      title))
+              (label base)
+              (n 1))
+         (while (gethash label used)
+           (setq n (1+ n)
+                 label (format "%s (%d)" base n)))
+         (puthash label t used)
+         label))
+     chats)))
+
+(defun eca-chat--resume-cells (chat)
+  "Return the cells telling about CHAT, a chat/list entry, when resuming.
+In the columns of `eca-chat--resume-columns': when it was last active,
+its prompts, or its messages for servers not telling them, its agent,
+its model and its notes: whether it runs, whether it's an inline chat
+and its flags.  Each cell is a string, or nil when CHAT lacks it."
+  (let* ((time (eca-chat--relative-time
+                (or (plist-get chat :updatedAt) (plist-get chat :createdAt))))
+         (prompts (plist-get chat :userMessageCount))
+         (messages (plist-get chat :messageCount))
+         (count (cond
+                 (prompts (format "%d prompt%s" prompts
+                                  (if (= prompts 1) "" "s")))
+                 (messages (format "%d message%s" messages
+                                   (if (= messages 1) "" "s")))))
+         (flags (seq-filter #'stringp (append (plist-get chat :flags) nil)))
+         (notes (delq nil
+                      (list
+                       (when (member (plist-get chat :status)
+                                     '("running" "stopping"))
+                         (propertize "running" 'face 'warning))
+                       (when (equal (plist-get chat :kind) "inline")
+                         (propertize "inline" 'face 'shadow))
+                       (when flags
+                         (propertize (concat "⚑ " (string-join flags ", "))
+                                     'face 'eca-chat-flag-face))))))
+    (list (when time (propertize time 'face 'shadow))
+          (when count (propertize count 'face 'shadow))
+          (when-let* ((agent (plist-get chat :agent)))
+            (propertize agent 'face 'shadow))
+          (when-let* ((model (plist-get chat :model)))
+            (propertize model 'face 'shadow))
+          (when notes (string-join notes " ")))))
+
+(defconst eca-chat--resume-columns '(right right left left left)
+  "Alignment of the columns of the chats in the resume picker.
+See `eca-chat--resume-cells'.")
+
+(defconst eca-chat--resume-label-max-width 50
+  "Widest label the columns of the resume picker line up after.
+Longer labels push their own columns further, not those of all
+chats.")
+
+(defun eca-chat--resume-pad (text width align)
+  "Return TEXT padded with spaces to WIDTH columns, aligned to ALIGN.
+ALIGN is `left' or `right'."
+  (let ((padding (make-string (max 0 (- width (string-width text))) ?\s)))
+    (if (eq align 'right)
+        (concat padding text)
+      (concat text padding))))
+
+(defun eca-chat--resume-rows (chats)
+  "Return the rows of the resume picker for CHATS, chat/list entries.
+Each row is (LABEL ANNOTATION CHAT), in the order of CHATS: LABEL is
+the completion candidate, see `eca-chat--resume-labels', and
+ANNOTATION tells about the chat in columns lined up across chats,
+those no chat fills left out, see `eca-chat--resume-cells'."
+  (when chats
+    (let* ((labels (eca-chat--resume-labels chats))
+           (rows (mapcar #'eca-chat--resume-cells chats))
+           (label-width (min eca-chat--resume-label-max-width
+                             (apply #'max (mapcar #'string-width labels))))
+           (widths (apply #'cl-mapcar
+                          (lambda (&rest cells)
+                            (apply #'max (mapcar (lambda (cell)
+                                                   (string-width (or cell "")))
+                                                 cells)))
+                          rows)))
+      (cl-mapcar
+       (lambda (label cells chat)
+         (let ((columns (delq nil
+                              (cl-mapcar
+                               (lambda (cell width align)
+                                 (unless (zerop width)
+                                   (eca-chat--resume-pad (or cell "")
+                                                         width align)))
+                               cells widths eca-chat--resume-columns))))
+           (list label
+                 (string-trim-right
+                  (concat (make-string (max 2 (- (+ label-width 2)
+                                                 (string-width label)))
+                                       ?\s)
+                          (string-join columns "  ")))
+                 chat)))
+       labels rows chats))))
+
+(defun eca-chat--read-chat-to-resume (chats &optional initial-input)
+  "Ask which of CHATS, chat/list entries, to resume and return it.
+They're offered in their order, the first one being the default.
+INITIAL-INPUT, when non-nil, is the text the minibuffer starts with,
+filtering them.  Return nil when nothing was picked."
+  (let* ((rows (eca-chat--resume-rows chats))
+         (labels (mapcar #'car rows))
+         (table (lambda (string pred action)
+                  (if (eq action 'metadata)
+                      `(metadata
+                        (display-sort-function . identity)
+                        (cycle-sort-function . identity)
+                        (annotation-function
+                         . ,(lambda (label) (nth 1 (assoc label rows)))))
+                    (complete-with-action action labels string pred))))
+         ;; Bound to t when RET actions a button, like the resume link,
+         ;; which would let the minibuffer prompt be edited.
+         (inhibit-read-only nil)
+         (choice (completing-read "Resume chat: " table nil t
+                                  initial-input nil (car labels))))
+    (nth 2 (assoc choice rows))))
+
+(defun eca-chat--resume-chat (session chat-id from-buffer)
+  "Open CHAT-ID, a chat SESSION's server keeps, in a new chat buffer.
+FROM-BUFFER is the buffer where resuming started: a new chat still
+showing the welcome message there is closed once the chat opens, see
+`eca-chat--handle-open-response'."
+  (eca-chat--begin-opening session chat-id)
+  (condition-case err
+      (eca-api-request-async
+       session
+       :method "chat/open"
+       :params (append (list :chatId chat-id)
+                       (when eca-chat-history-page-size
+                         (list :limit eca-chat-history-page-size)))
+       :success-callback
+       (lambda (open-res)
+         (eca-chat--handle-open-response
+          session from-buffer chat-id open-res))
+       :error-callback
+       (lambda (request-err)
+         (eca-chat--finish-opening session chat-id)
+         (user-error "Failed to resume: %s" request-err)))
+    (error
+     (eca-chat--finish-opening session chat-id)
+     (signal (car err) (cdr err)))))
+
 ;;;###autoload
-(defun eca-chat-resume ()
-  "Select and resume a previous ECA session."
+(defun eca-chat-resume (&optional query)
+  "Pick a previous chat of the session and resume it in a new chat.
+Offers the chats the server keeps that aren't open, the most recently
+active first, with when each was last active, its prompts, agent and
+model, and its flags, see `eca-chat--resume-cells'.  QUERY, the text
+typed after /resume, filters them, and \"latest\" resumes the first
+one without asking.  A new chat still showing the welcome message,
+where this started, closes once the chat is resumed."
   (interactive)
-  (let* ((session (eca-session))
-         (from-buf (current-buffer)))
+  (let ((session (eca-session))
+        (from-buffer (current-buffer)))
     (eca-assert-session-running session)
-    (let* ((res (eca-api-request-sync session :method "chat/list"))
-           ;; Drop entries the server can't actually re-open: nil ids show up
-           ;; for legacy DB rows that pre-date the per-chat `:id` field, and
-           ;; picking them would silently no-op because `chat/open' returns
-           ;; a false `found' or legacy `found?' field.
-           (chats (cl-remove-if-not (lambda (c) (plist-get c :id))
-                                    (append (plist-get res :chats) nil))))
-      (if (null chats)
-          (message "No previous sessions to resume.")
-        (let* ((id-by-label  (make-hash-table :test 'equal))
-               (ann-by-label (make-hash-table :test 'equal))
-               (labels       nil))
-          (seq-do
-           (lambda (chat)
-             (let* ((id    (plist-get chat :id))
-                    (title (or (plist-get chat :title) "Untitled"))
-                    (model (plist-get chat :model))
-                    (count (plist-get chat :messageCount))
-                    (upd   (plist-get chat :updatedAt))
-                    (label (if (gethash title id-by-label)
-                               (concat title " (" id ")")
-                             title))
-                    (ann   (concat
-                            (when model
-                              (propertize (concat "  " model) 'face 'shadow))
-                            (when count
-                              (propertize (format "  %d msgs" count) 'face 'shadow))
-                            (when-let* ((rel (eca-chat--relative-time upd)))
-                              (propertize (concat "  " rel)
-                                          'face 'eca-chat-elapsed-time-face)))))
-               (puthash label id id-by-label)
-               (puthash label ann ann-by-label)
-               (push label labels)))
-           chats)
-          (setq labels (nreverse labels))
-          (when-let* ((chosen (completing-read
-                               "Resume session: "
-                               (lambda (string pred action)
-                                 (if (eq action 'metadata)
-                                     `(metadata
-                                       (display-sort-function . ,#'identity)
-                                       (annotation-function
-                                        . ,(lambda (candidate)
-                                             (gethash candidate ann-by-label))))
-                                   (complete-with-action action labels string pred)))
-                               nil t))
-                      (chat-id (gethash chosen id-by-label)))
-            (eca-chat--begin-opening session chat-id)
-            (condition-case err
-                (eca-api-request-async
-                 session
-                 :method "chat/open"
-                 :params (append (list :chatId chat-id)
-                                 (when eca-chat-history-page-size
-                                   (list :limit eca-chat-history-page-size)))
-                 :success-callback
-                 (lambda (open-res)
-                   (eca-chat--handle-open-response
-                    session from-buf chat-id open-res))
-                 :error-callback
-                 (lambda (request-err)
-                   (eca-chat--finish-opening session chat-id)
-                   (user-error "Failed to resume: %s" request-err)))
-              (error
-               (eca-chat--finish-opening session chat-id)
-               (signal (car err) (cdr err))))))))))
+    (let* ((listed (append (plist-get (eca-api-request-sync
+                                       session :method "chat/list")
+                                      :chats)
+                           nil))
+           (chats (eca-chat--resumable-chats session listed)))
+      (cond
+       ((null listed)
+        (message "No previous chats to resume."))
+       ((null chats)
+        (message "No previous chats to resume: they're all open."))
+       ((and query (string= (downcase query) "latest"))
+        (eca-chat--resume-chat session (plist-get (car chats) :id)
+                               from-buffer))
+       ((when-let* ((chat (eca-chat--read-chat-to-resume chats query)))
+          (eca-chat--resume-chat session (plist-get chat :id)
+                                 from-buffer)))))))
 
 ;;; Reopening chats after a restart
 

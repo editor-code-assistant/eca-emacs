@@ -107,10 +107,11 @@ Chat
 - `eca-switch-to-chat`: Switch to an active chat across sessions
 - `eca-switch-to-project-chat`: Switch to a chat for the current session
 - `eca-chat-select`: Select a chat for existing session
+- `eca-chat-resume`: Pick a previous chat of the session to resume in a new chat, also typing `/resume` in the prompt or clicking `Resume a previous session` in a new chat. It offers the chats that aren't open, the most recently active first, telling when each was last active, its prompts, agent, model, whether it runs or is an inline chat, and its flags. Text after `/resume` filters them, and `/resume latest` resumes the most recent one right away.
 - `eca-chat-new`: Start a new chat for current session/workspace folders.
 - `eca-chat-rename`: Rename current chat
 - `eca-chat-clear`: Clear chat messages both on server and local.
-- `eca-chat-reset`: Close current chat buffer and start a new one (the chat stays on the server, resumable via `/resume`)
+- `eca-chat-reset`: Close current chat buffer and start a new one (the chat stays on the server, resumable via `/resume` or `eca-chat-resume`)
 - `eca-chat-delete`: Delete the active chat from the server without prompting (works from any buffer in the project)
 - `eca-chat-select-model`: Change chat model
 - `eca-chat-select-agent`: Change chat agent
