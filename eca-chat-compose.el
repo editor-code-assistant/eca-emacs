@@ -23,6 +23,15 @@
 
 ;; Variables
 
+(defvar eca-chat-compose-sent-functions nil
+  "Abnormal hook run once a compose buffer sent its prompt.
+Each function is called with the target chat buffer and the sent
+text, after `eca-chat-compose-send' sent the text as a prompt or
+steered it into the running one.  It runs in the compose buffer,
+before it is killed, so a buffer-local value applies.  It does not
+run when the compose is cancelled or the send refused, e.g. when
+the chat waits for an answer.")
+
 (defvar-local eca-chat-compose--target-buffer nil
   "The chat buffer the composed prompt will be sent to.")
 
@@ -166,7 +175,10 @@ buffer content as a prompt to that chat;
 
 (defun eca-chat-compose-send ()
   "Send the composed prompt to the captured target chat.
-Kills the compose buffer afterwards."
+A running chat, or one waiting for an approval, gets it steered
+into its running prompt, as RET does in the chat.  A chat waiting
+for an answer refuses it, and the compose buffer stays.  Once sent,
+runs `eca-chat-compose-sent-functions' and kills the compose buffer."
   (interactive)
   (let ((text (string-trim (buffer-string)))
         (target eca-chat-compose--target-buffer)
@@ -176,16 +188,28 @@ Kills the compose buffer afterwards."
       (user-error "Nothing to send"))
     (unless (buffer-live-p target)
       (user-error "The target chat buffer no longer exists"))
-    (setf (eca--session-last-chat-buffer session) target)
-    (eca-chat--with-current-buffer target
-      ;; Sent with its text properties from the prompt field, as on RET:
-      ;; `eca-chat--send-prompt' expands the @context and #filepath items
-      ;; of the text and takes their contexts from the prompt field.
-      (eca-chat--set-prompt text)
-      (eca-chat--send-prompt session text))
-    (setq eca-chat-compose--original-prompt nil)
-    (quit-window t)
-    (eca-info "Prompt sent to %s" (buffer-name target))))
+    ;; RET neither sends nor steers while a question waits, even when a
+    ;; tool call waits for approval too, the status then telling that:
+    ;; refuse, keeping the compose buffer to send once it is answered.
+    (when (buffer-local-value 'eca-chat--pending-questions target)
+      (user-error "The chat is waiting for an answer"))
+    (let ((steer (not (eq (eca-chat-status target) 'idle))))
+      (setf (eca--session-last-chat-buffer session) target)
+      (eca-chat--with-current-buffer target
+        ;; Sent with its text properties from the prompt field, as on RET:
+        ;; `eca-chat--send-prompt' expands the @context and #filepath items
+        ;; of the text and takes their contexts from the prompt field.
+        (eca-chat--set-prompt text)
+        (if steer
+            ;; A busy chat would run a second prompt alongside the running
+            ;; one: steer the text into the running turn, as RET does.
+            (eca-chat--steer-prompt session text)
+          (eca-chat--send-prompt session text)))
+      (setq eca-chat-compose--original-prompt nil)
+      (run-hook-with-args 'eca-chat-compose-sent-functions target text)
+      (quit-window t)
+      (eca-info (if steer "Prompt steered into %s" "Prompt sent to %s")
+                (buffer-name target)))))
 
 (defun eca-chat-compose-cancel ()
   "Discard the composed prompt and kill the compose buffer.
