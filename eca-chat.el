@@ -5723,15 +5723,29 @@ See `eca-chat-tool-call-auto-expansion-max-length'."
       (<= (or (eca-chat--expandable-content-length id) 0)
           eca-chat-tool-call-auto-expansion-max-length)))
 
+(defun eca-chat--extra-argument-rows (args handled)
+  "Return a content table row for the keys of ARGS not in HANDLED.
+Specialized tool calls list the keys they already show, so that new
+arguments are visible without a client update."
+  (when (consp args)
+    (let ((extra (cl-loop for (key value) on args by #'cddr
+                          unless (memq key handled) append (list key value))))
+      (when extra `(("Additional arguments" . ,extra))))))
+
 (defun eca-chat--tool-call-file-change-details
     (content label approval-text time status _tool-call-next-line-spacing roots &optional parent-id)
   "Update tool call UI showing file change details.
 CONTENT is the tool call content, LABEL is the label.
 Can include optional APPROVAL-TEXT and TIME.
 Append STATUS, ROOTS and optional PARENT-ID."
-  (-let* (((&plist :name name :details details :id id) content)
+  (-let* (((&plist :name name :arguments args :details details :id id) content)
           (path (eca--path-remote-to-local (plist-get details :path)))
           (diff (plist-get details :diff))
+          ;; Both native and MCP edits can supply a diff instead of raw text.
+          (handled (append '(:all_occurrences)
+                           (when path '(:path :file_path))
+                           (when diff '(:content :original_content :new_content
+                                        :old_string :new_string :match_form :new_form))))
           (view-diff-btn
            (when (and path diff)
              (eca-buttonize
@@ -5750,8 +5764,12 @@ Append STATUS, ROOTS and optional PARENT-ID."
         (concat " " view-diff-btn))
       approval-text)
      (eca-chat--tool-call-body
-      (concat "Tool: " (eca-chat--tool-call-inline-code name) "\n"
-              (eca-chat--file-change-diff path diff roots)))
+      (concat "Tool: " (eca-chat--tool-call-inline-code name)
+              (eca-chat--content-table
+               `(,@(when (plist-get args :all_occurrences)
+                     '(("All occurrences" . "yes")))
+                 ,@(eca-chat--extra-argument-rows args handled)))
+              "\n" (eca-chat--file-change-diff path diff roots)))
      nil
      parent-id)))
 
@@ -5796,6 +5814,12 @@ auto-allowed or manually approved), coloring commands accordingly."
           (raw-command (or (plist-get args :command) ""))
           (work-dir (plist-get args :working_directory))
           (background (plist-get args :background))
+          (timeout (plist-get args :timeout))
+          (handled (append '(:command :working_directory :background)
+                           (when (numberp timeout) '(:timeout))
+                           (when (and (equal (plist-get content :name) "git")
+                                      (plist-get content :summary))
+                             '(:operation :summary))))
           (annotate? (and approval-text t))
           (show-breakdown? (or (> (length commands) 1)
                                (and annotate?
@@ -5825,6 +5849,10 @@ auto-allowed or manually approved), coloring commands accordingly."
                         (when background
                           (concat "\n" (propertize (format "background: %s" background)
                                                    'font-lock-face 'eca-chat--tool-call-table-key-face)))
+                        (eca-chat--content-table
+                         `(,@(when (numberp timeout)
+                               `(("timeout" . ,(format "%gs" (/ timeout 1000.0)))))
+                           ,@(eca-chat--extra-argument-rows args handled)))
                         (when (and output-text (not (string-empty-p output-text)))
                           (concat "\n" (eca-chat--content-table `(("Output" . ,output-text))))))))
     (eca-chat--update-expandable-content
@@ -5882,10 +5910,16 @@ Can include optional APPROVAL-TEXT and TIME.
 Append STATUS symbol.  Optional PARENT-ID for nested rendering."
   (-let* ((agent-name (plist-get args :agent))
           (task (plist-get args :task))
-          (model (plist-get details :model))
-          (variant (plist-get details :variant))
+          (model (or (plist-get details :model) (plist-get args :model)))
+          (variant (or (plist-get details :variant) (plist-get args :variant)))
           (step (plist-get details :step))
           (max-steps (plist-get details :maxSteps))
+          (chat-id (plist-get details :subagentChatId))
+          ;; The server prefixes the report with a handle for the parent model.
+          (output-text (if (and output-text chat-id)
+                           (string-remove-prefix (concat "Subagent chat_id: " chat-id "\n\n")
+                                                 output-text)
+                         output-text))
           (usage-str (eca-chat--subagent-usage-str id))
           (steps-info (eca-chat--subagent-steps-info step max-steps usage-str))
           (existing-ov (eca-chat--get-expandable-content id))
@@ -5897,12 +5931,22 @@ Append STATUS symbol.  Optional PARENT-ID for nested rendering."
                                     eca-chat-mcp-tool-call-pending-approval-symbol))
                       (eca-chat--tool-call-status-symbol 'pending)
                     status))
-          (new-label (eca-chat--tool-call-label-with-status
-                      (concat (eca-chat--subagent-label label status) steps-info)
-                      status time approval-text))
           (has-children? (and existing-ov
                               (eca-chat--segments-children
-                               (overlay-get existing-ov 'eca-chat--expandable-content-segments)))))
+                               (overlay-get existing-ov 'eca-chat--expandable-content-segments))))
+          ;; Only the input chat_id distinguishes a continuation from a new chat.
+          (label (if (string-blank-p (or (plist-get args :chat_id) ""))
+                     label
+                   (let ((marker (if (or has-children? (> (or step 0) 1)
+                                         (eq (get-text-property 0 'eca-chat--tool-call-state status)
+                                             'success))
+                                     " (resumed)" " (resume)")))
+                     (if (and agent-name (string-prefix-p agent-name label))
+                         (concat agent-name marker (substring label (length agent-name)))
+                       (concat label marker)))))
+          (new-label (eca-chat--tool-call-label-with-status
+                      (concat (eca-chat--subagent-label label status) steps-info)
+                      status time approval-text)))
     (if has-children?
         ;; Block already has nested child content (subagent tool calls, reasoning,
         ;; approval prompts, etc).  Only update the label line to reflect the new
@@ -5933,6 +5977,8 @@ Append STATUS symbol.  Optional PARENT-ID for nested rendering."
         `(("Agent" . ,agent-name)
           ("Model" . ,model)
           ,@(when variant `(("Variant" . ,variant)))
+          ,@(eca-chat--extra-argument-rows
+             args '(:agent :task :activity :chat_id :model :variant))
           ,@(when task `(("Task" . ,(concat task "\n\n"))))
           ,@(when output-text `(("Output" . ,(concat "\n" output-text))))))
        nil
