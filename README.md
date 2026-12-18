@@ -97,7 +97,8 @@ Server / process
   resume a closed chat (`R`), refresh (`g`) and quit (`q`). When
   `eca-buttons-allow-mouse` is enabled, clicking the workspace text
   folds/unfolds it and clicking a chat switches to it
-- `eca-settings`: Open the centralized settings panel (MCP servers, and more in the future)
+- `eca-settings`: Open the settings panel
+- `eca-settings-open-menu`: Choose a settings tab (MCPs, Jobs, Providers or Global Config), also available from the ⚙ in the chat header
 - `eca-mcp-toggle-server`: Filter MCP servers and start, stop, or connect one
 - `eca-open-global-config`: Open ECA global config file
 
@@ -333,9 +334,9 @@ You can access the transient menu with common commands via `M-x eca-transient-me
 | Chat: save image at point (or last)           | <kbd>C-c</kbd> <kbd>C-z</kbd> <kbd>s</kbd> |
 | Chat: open transient menu                     | <kbd>C-c</kbd> <kbd>.</kbd>        |
 | Chat: go to settings                          | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
-| Settings: go to chat                          | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
-| Settings: refresh current tab                 | <kbd>g</kbd>                        |
-| Settings: quit                                | <kbd>q</kbd>                        |
+| Settings: close panel, including Global Config | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
+| Settings: refresh current read-only tab        | <kbd>g</kbd>                        |
+| Settings: close panel from a read-only tab     | <kbd>q</kbd> (default `quit-window` binding) |
 | Settings: open transient menu                 | <kbd>C-c</kbd> <kbd>.</kbd>        |
 | MCPs tab: show/hide the details of a server   | <kbd>RET</kbd> / <kbd>TAB</kbd>    |
 | MCPs tab: start, stop, retry or connect       | <kbd>s</kbd>                        |

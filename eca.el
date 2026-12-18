@@ -449,7 +449,6 @@ e.g. when it can't read its config."
       (eca-api-notify session :method "exit"))
     (eca-process-stop session)
     (eca-chat-exit session)
-    (eca-settings-exit session)
     (eca--emacs-errors-exit session)
     (eca-delete-session session)))
 
