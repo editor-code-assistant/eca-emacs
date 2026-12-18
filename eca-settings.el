@@ -17,8 +17,11 @@
 
 (require 'eca-util)
 
-(declare-function eca "eca" (&optional arg))
 (declare-function tab-line-format "tab-line")
+
+;; Bound locally when dismissing a panel on Emacs 31 and later.
+(defvar quit-window-kill-buffer)
+(defvar quit-restore-window-no-switch)
 
 ;; Faces
 
@@ -82,10 +85,23 @@ preserving tab order."
 (defvar-local eca-settings--tab-key nil
   "The tab key for this settings buffer.")
 
+(defvar-local eca-settings--owner nil
+  "Session that opened this tab, independent of directory lookup.")
+
+(defvar-local eca-settings--draft-workspace nil
+  "Original workspace folders of an unsaved file left by a closed session.")
+
+(defun eca-settings--workspace (session)
+  "Return the folders that identify SESSION across workspace edits and restarts."
+  (or (eca--session-initial-workspace-folders session)
+      (eca--session-workspace-folders session)))
+
 (defun eca-settings--buffer-name (tab-key session)
-  "Return buffer name for TAB-KEY in SESSION."
+  "Return a stable buffer name for TAB-KEY in SESSION."
   (format "<eca-settings[%s]:%s:%s>"
-          (eca--session-project-name session)
+          (if-let* ((root (car (eca-settings--workspace session))))
+              (file-name-nondirectory (directory-file-name root))
+            "unknown")
           tab-key
           (eca--session-id session)))
 
@@ -99,58 +115,33 @@ preserving tab order."
    (generate-new-buffer-name
     (eca-settings--buffer-name tab-key session))))
 
-(defun eca-settings--get-or-create-tab-buffer (tab-key session)
-  "Get or create settings buffer for TAB-KEY in SESSION.
-When creating, calls the tab's registered :create-fn."
-  (or (when-let* ((buf (eca-settings--get-buffer tab-key session)))
-        (when (buffer-live-p buf) buf))
-      (when-let* ((tab (eca-settings--find-tab tab-key)))
-        (funcall (plist-get tab :create-fn) session))))
-
-(defun eca-settings--ensure-all-buffers (session)
-  "Ensure all registered tab buffers exist for SESSION."
-  (dolist (tab eca-settings--tabs)
-    (let ((key (plist-get tab :key)))
-      (eca-settings--get-or-create-tab-buffer key session))))
+(defun eca-settings--get-or-create-tab-buffer (key session)
+  "Return the buffer for KEY in SESSION, creating it on first visit."
+  (or (eca-settings--get-buffer key session)
+      (when-let* ((tab (eca-settings--find-tab key)))
+        (funcall (plist-get tab :create-fn) session))
+      (user-error "Unknown settings tab: %s" key)))
 
 ;; Tab-line
 
 (defun eca-settings--tab-line-tabs ()
-  "Return tab descriptors for all registered settings tabs."
-  (when-let* ((session (ignore-errors (eca-session))))
-    (let ((current-key eca-settings--tab-key))
-      (-keep
-       (lambda (tab-def)
-         (let* ((key (plist-get tab-def :key))
-                (label (plist-get tab-def :label))
-                (buf (eca-settings--get-buffer key session)))
-           (when (and buf (buffer-live-p buf))
-             `(tab
-               (name . ,(format " %s " label))
-               (tab-key . ,key)
-               (buffer . ,buf)
-               (selected . ,(string= key current-key))))))
-       eca-settings--tabs))))
+  "List all tabs without opening their buffers during redisplay."
+  (mapcar (lambda (tab)
+            (let ((key (plist-get tab :key)))
+              `(tab (name . ,(format " %s " (plist-get tab :label)))
+                    (select . ,(lambda () (eca-settings key)))
+                    (selected . ,(equal key eca-settings--tab-key)))))
+          eca-settings--tabs))
 
-(defun eca-settings--tab-line-face (tab _tabs face _selected-p _buffer)
-  "Dim non-selected settings tabs.
-Applies `eca-tab-inactive-face' to non-selected TAB,
-preserving the base FACE."
-  (if (cdr (assq 'selected tab))
+(defun eca-settings--tab-line-face (_tab _tabs face _buffer-p selected-p)
+  "Dim FACE unless SELECTED-P."
+  (if selected-p
       face
     `(:inherit (eca-tab-inactive-face ,face))))
 
-(defun eca-settings--tab-line-close (&optional _event)
-  "Close settings panel and return to ECA chat."
-  (interactive "e")
-  (when-let* ((session (eca-session)))
-    (eca-settings-exit session))
-  (ignore-errors (eca)))
-
 (defvar eca-settings--close-keymap
   (let ((map (make-sparse-keymap)))
-    (define-key map [tab-line mouse-1]
-                #'eca-settings--tab-line-close)
+    (define-key map [tab-line mouse-1] #'eca-settings-close)
     map)
   "Keymap for the close button in the tab-line.")
 
@@ -161,47 +152,39 @@ preserving the base FACE."
                     'face '(:inherit (shadow tab-line))
                     'mouse-face 'highlight
                     'pointer 'hand
-                    'help-echo "Return to ECA chat"
+                    'help-echo "Close settings"
                     'keymap eca-settings--close-keymap)))
 
-(defun eca-settings--switch-tab (offset)
-  "Switch to the settings tab OFFSET positions away, wrapping around.
-Return the selected buffer, or nil when there is nothing to switch."
-  (let* ((buffers (-keep (lambda (tab) (cdr (assq 'buffer tab)))
-                         (eca-settings--tab-line-tabs)))
-         (pos (-elem-index (current-buffer) buffers)))
-    (when (and pos (> (length buffers) 1))
-      (let ((buffer (nth (mod (+ pos offset) (length buffers)) buffers))
-            (switch-to-buffer-obey-display-actions nil))
-        (switch-to-buffer buffer)
-        buffer))))
+(defun eca-settings--switch-tab (offset &optional event)
+  "Move OFFSET tabs in the window targeted by EVENT, wrapping around."
+  (cond
+   ((consp event)
+    (with-selected-window (posn-window (event-start event))
+      (eca-settings--switch-tab offset)))
+   ((not (bound-and-true-p tab-line-mode))
+    (if (< offset 0) (previous-buffer (- offset)) (next-buffer offset)))
+   (t
+    (let* ((keys (mapcar (lambda (tab) (plist-get tab :key)) eca-settings--tabs))
+           (pos (-elem-index eca-settings--tab-key keys)))
+      (when (and pos (cdr keys))
+        (eca-settings (nth (mod (+ pos offset) (length keys)) keys)))))))
 
-(defun eca-settings-previous-tab (&optional arg)
-  "Switch to the ARGth previous settings tab, wrapping around.
-Falls back to `previous-buffer' when the settings tab-line is off.
-Emacs 31 only binds `C-x <left>' to tab switching under
-`global-tab-line-mode', so settings buffers bind it themselves."
-  (interactive "p")
-  (if (bound-and-true-p tab-line-mode)
-      (eca-settings--switch-tab (- (or arg 1)))
-    (previous-buffer arg)))
+(defun eca-settings-previous-tab (&optional arg event)
+  "Select the ARGth previous settings tab at EVENT, wrapping around."
+  (interactive (list (prefix-numeric-value current-prefix-arg) last-nonmenu-event))
+  (eca-settings--switch-tab (- (or arg 1)) event))
 
-(defun eca-settings-next-tab (&optional arg)
-  "Switch to the ARGth next settings tab, wrapping around.
-Falls back to `next-buffer' when the settings tab-line is off.
-Emacs 31 only binds `C-x <right>' to tab switching under
-`global-tab-line-mode', so settings buffers bind it themselves."
-  (interactive "p")
-  (if (bound-and-true-p tab-line-mode)
-      (eca-settings--switch-tab (or arg 1))
-    (next-buffer arg)))
+(defun eca-settings-next-tab (&optional arg event)
+  "Select the ARGth next settings tab at EVENT, wrapping around."
+  (interactive (list (prefix-numeric-value current-prefix-arg) last-nonmenu-event))
+  (eca-settings--switch-tab (or arg 1) event))
 
 (defvar eca-settings-tabs-map
   (let ((map (make-sparse-keymap)))
-    ;; Only Emacs 30 bound these in `tab-line-mode-map': Emacs 28 and
-    ;; 29 never did, and Emacs 31 only binds them globally under
-    ;; `global-tab-line-mode', so the buffer-local settings tab-line
-    ;; lacks them.  Bind them explicitly.
+    ;; Emacs 30 binds these commands in `tab-line-mode-map'.  They only
+    ;; count tabs with buffers, skipping the ones we haven't visited.
+    (define-key map [remap tab-line-switch-to-prev-tab] #'eca-settings-previous-tab)
+    (define-key map [remap tab-line-switch-to-next-tab] #'eca-settings-next-tab)
     (define-key map (kbd "C-x <left>") #'eca-settings-previous-tab)
     (define-key map (kbd "C-x <right>") #'eca-settings-next-tab)
     (define-key map (kbd "C-x C-<left>") #'eca-settings-previous-tab)
@@ -218,20 +201,33 @@ own major mode, like the JSON one of the global config tab."
   :keymap eca-settings-tabs-map
   :lighter nil)
 
+(defvar eca-settings--panel-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [remap quit-window] #'eca-settings-close)
+    (define-key map (kbd "C-c C-,") #'eca-settings-close)
+    (define-key map (kbd "C-c .") #'eca-transient-menu)
+    map)
+  "Commands shared by settings buffers, including editable tabs.")
+
+(defun eca-settings--set-owner (session)
+  "Associate the current tab with SESSION, or detach a draft if nil."
+  (setq eca-settings--draft-workspace (unless session
+                                        (eca-settings--workspace eca-settings--owner))
+        eca-settings--owner session
+        eca--session-id-cache (and session (eca--session-id session))))
+
 (defun eca-settings--setup-tab-line (tab-key &optional session)
-  "Setup tab-line in current buffer for TAB-KEY.
-With the tab-line come the keys switching tabs, see
-`eca-settings--tabs-mode'.  When SESSION is provided,
-cache its ID so that `eca-session' can find it from
-this buffer."
+  "Set up the settings panel for TAB-KEY in SESSION."
   (setq-local eca-settings--tab-key tab-key)
-  (when session
-    (setq-local eca--session-id-cache
-                (eca--session-id session)))
+  ;; Keep the major mode's bindings and never modify its shared map.
+  (use-local-map (make-composed-keymap (current-local-map) eca-settings--panel-map))
+  (when session (eca-settings--set-owner session))
   (when eca-settings-tab-line
     (require 'tab-line)
-    (setq-local tab-line-tabs-function
-                #'eca-settings--tab-line-tabs)
+    ;; Virtual tabs have no buffer.  Native Close Other Tabs would pass
+    ;; nil to `kill-buffer', killing whichever buffer is current instead.
+    (setq-local tab-line-close-tab-function #'ignore)
+    (setq-local tab-line-tabs-function #'eca-settings--tab-line-tabs)
     (setq-local tab-line-tab-face-functions
                 '(eca-settings--tab-line-face))
     (setq-local tab-line-new-button-show nil)
@@ -243,33 +239,20 @@ this buffer."
     (setq-local tab-line-format
                 '(:eval (eca-settings--tab-line-with-close)))))
 
-(defun eca-settings--force-tab-line-update ()
-  "Force tab-line redraw in all settings windows."
-  (walk-windows
-   (lambda (win)
-     (when (buffer-local-value 'eca-settings--tab-key
-                               (window-buffer win))
-       (set-window-parameter win 'tab-line-cache nil)))
-   nil t)
-  (force-mode-line-update t))
-
 ;; Refresh
 
 (defun eca-settings-refresh-tab (tab-key session)
-  "Refresh the settings buffer for TAB-KEY in SESSION."
-  (when-let* ((tab (eca-settings--find-tab tab-key))
-              (buf (eca-settings--get-buffer tab-key session))
+  "Refresh TAB-KEY in SESSION if it has been opened."
+  (when-let* ((buf (eca-settings--get-buffer tab-key session))
+              (tab (eca-settings--find-tab tab-key))
               (refresh-fn (plist-get tab :refresh-fn)))
-    (when (buffer-live-p buf)
-      (funcall refresh-fn session buf)
-      (eca-settings--force-tab-line-update))))
+    (funcall refresh-fn session buf)))
 
 (defun eca-settings--refresh-current ()
   "Refresh the currently displayed settings tab."
   (interactive)
-  (when-let* ((session (ignore-errors (eca-session)))
-              (key eca-settings--tab-key))
-    (eca-settings-refresh-tab key session)))
+  (when eca-settings--owner
+    (eca-settings-refresh-tab eca-settings--tab-key eca-settings--owner)))
 
 ;; Mode
 
@@ -277,10 +260,6 @@ this buffer."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "g")
                 #'eca-settings--refresh-current)
-    (define-key map (kbd "q") #'quit-window)
-    (define-key map (kbd "C-c C-,")
-                (lambda () (interactive) (eca)))
-    (define-key map (kbd "C-c .") #'eca-transient-menu)
     map)
   "Keymap for `eca-settings-mode'.")
 
@@ -292,72 +271,110 @@ this buffer."
 
 ;; Entry point
 
-(defun eca-settings--find-window ()
-  "Find a window displaying a settings buffer, or nil."
-  (let ((found nil))
-    (walk-windows
-     (lambda (win)
-       (when (buffer-local-value 'eca-settings--tab-key
-                                 (window-buffer win))
-         (setq found win)))
-     nil t)
-    found))
+(defun eca-settings--find-window (session)
+  "Find SESSION's settings panel on the selected frame."
+  (get-window-with-predicate
+   (lambda (win)
+     (eq session (buffer-local-value 'eca-settings--owner (window-buffer win))))))
+
+(defun eca-settings--show-tab (window buffer)
+  "Show BUFFER in WINDOW without adding tabs to its return history."
+  (let ((old (window-buffer window))
+        (dedicated (window-dedicated-p window)))
+    (unless (eq buffer old)
+      ;; `switch-to-buffer' records another return point on Emacs 31.
+      (set-window-dedicated-p window nil)
+      (unwind-protect (set-window-buffer window buffer)
+        (set-window-dedicated-p window dedicated))
+      (unrecord-window-buffer window old)
+      ;; Keep the panel's original destination.  `quit-window' only uses
+      ;; a return point if its fourth element is the displayed buffer.
+      (dolist (param '(quit-restore quit-restore-prev))
+        (let ((restore (copy-sequence (window-parameter window param))))
+          (when (eq (nth 3 restore) old)
+            (setf (nth 3 restore) buffer)
+            (set-window-parameter window param restore))))))
+  (select-window window))
 
 ;;;###autoload
 (defun eca-settings (&optional tab-key)
-  "Open the ECA settings panel.
-Optional TAB-KEY focuses a specific tab."
+  "Open the ECA settings panel, optionally selecting TAB-KEY."
   (interactive)
   (let ((session (eca-session)))
     (eca-assert-session-running session)
     (unless eca-settings--tabs
       (user-error "No settings tabs registered"))
-    (eca-settings--ensure-all-buffers session)
-    (let* ((key (or tab-key
-                    (plist-get (car eca-settings--tabs) :key)))
-           (buf (eca-settings--get-or-create-tab-buffer
-                 key session))
-           (existing-win (eca-settings--find-window)))
-      (cond
-       ;; Target tab already visible
-       ((window-live-p (get-buffer-window buf))
-        (select-window (get-buffer-window buf)))
-       ;; Another settings tab visible, switch it
-       (existing-win
-        (select-window existing-win)
-        (switch-to-buffer buf))
-       ;; No settings window, open new
-       (t
-        (display-buffer buf eca-settings-display-params)
-        (select-window (get-buffer-window buf))))
-      (eca-settings--force-tab-line-update))))
+    (let* ((key (or tab-key (plist-get (car eca-settings--tabs) :key)))
+           (buf (eca-settings--get-or-create-tab-buffer key session))
+           (win (or (get-buffer-window buf) (eca-settings--find-window session))))
+      (if win
+          (eca-settings--show-tab win buf)
+        (select-window (display-buffer buf eca-settings-display-params)))
+      buf)))
 
 (defun eca-settings-open-menu (&optional event)
   "Choose a settings tab from the chat header menu.
 With mouse EVENT, use a popup when available, else the minibuffer."
   (interactive (list (when (mouse-event-p last-input-event)
                        last-input-event)))
-  (eca-assert-session-running (eca-session))
+  (unless event (eca-assert-session-running (eca-session)))
   (let* ((items (mapcar (lambda (tab)
                           (cons (plist-get tab :label) (plist-get tab :key)))
                         eca-settings--tabs))
          (key (if (and event (display-popup-menus-p))
                   (x-popup-menu event (list "Settings" (cons "Settings" items)))
-                (let ((label (completing-read "Open settings: " items nil t)))
-                  (cdr (assoc label items))))))
+                ;; Let plain names match after the icon, even with basic completion.
+                (let* ((completion-styles (append completion-styles '(substring)))
+                       (completion-ignore-case t)
+                       (label (completing-read "Open settings: " items nil t)))
+                  (cdr (assoc-string label items t))))))
     (when key
+      ;; Header clicks don't select the chat whose session we need.
+      (when event (select-window (posn-window (event-start event))))
       (eca-settings key))))
 
-(defun eca-settings-exit (session)
-  "Kill all settings buffers for SESSION."
+(defun eca-settings--quit-window (window)
+  "Restore WINDOW without discarding a draft or stealing focus."
+  ;; Bind the options in the panel itself, even from a process sentinel.
+  ;; For an active panel let `quit-window' restore the original selection.
+  (if (and (eq window (selected-window)) (eq (current-buffer) (window-buffer window)))
+      (let ((quit-window-kill-buffer nil)
+            (quit-restore-window-no-switch nil))
+        ;; Strong dedication would delete even a window borrowed from the chat.
+        (when (eq (window-dedicated-p window) t)
+          (set-window-dedicated-p window (and (window-parameter window 'window-side) 'side)))
+        (quit-window))
+    (with-selected-window window (eca-settings--quit-window window))))
+
+(defun eca-settings-close (&optional event)
+  "Close the settings panel at EVENT or in the selected window.
+Keep unsaved edits for the next visit."
+  (interactive (list (when (mouse-event-p last-input-event) last-input-event)))
+  (let* ((win (if event (posn-window (event-start event)) (selected-window)))
+         (buf (window-buffer win))
+         (session (buffer-local-value 'eca-settings--owner buf)))
+    (unless (buffer-local-value 'eca-settings--tab-key buf)
+      (user-error "Not in an ECA settings panel"))
+    (eca-settings--quit-window win)
+    (when session (eca-settings-exit session t))))
+
+(defun eca-settings-exit (session &optional hidden-only)
+  "Release SESSION's settings buffers except unsaved files.
+With HIDDEN-ONLY, leave other visible panels alone."
   (dolist (tab eca-settings--tabs)
-    (let* ((key (plist-get tab :key))
-           (buf (eca-settings--get-buffer key session)))
-      (when (and buf (buffer-live-p buf))
-        (when-let* ((win (get-buffer-window buf)))
-          (quit-window t win))
-        (when (buffer-live-p buf)
-          (kill-buffer buf))))))
+    (when-let* ((buf (eca-settings--get-buffer (plist-get tab :key) session))
+                ((eq (buffer-local-value 'eca-settings--owner buf) session)))
+      (unless hidden-only
+        (dolist (win (get-buffer-window-list buf nil t))
+          (eca-settings--quit-window win)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (cond
+           ((and buffer-file-name (buffer-modified-p))
+            (unless hidden-only (eca-settings--set-owner nil)))
+           ((not (get-buffer-window buf t)) (kill-buffer buf))))))))
+
+(add-hook 'eca-session-deleting-functions #'eca-settings-exit)
 
 (provide 'eca-settings)
 ;;; eca-settings.el ends here

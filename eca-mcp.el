@@ -93,8 +93,6 @@ the color of the text."
 
 ;; Internal
 
-(declare-function eca "eca.el" args)
-
 (defalias 'eca-mcp-open-menu #'eca-settings-open-menu)
 
 (defun eca-mcp--status-face (status)

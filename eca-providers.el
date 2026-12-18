@@ -513,9 +513,9 @@ When all methods are just API key entry, returns nil."
     :params nil
     :success-callback
     (lambda (result)
-      (setf (eca--session-providers session)
-            (append (plist-get result :providers) nil))
       (when (buffer-live-p buffer)
+        (setf (eca--session-providers session)
+              (append (plist-get result :providers) nil))
         (eca-providers--render session buffer)))
     :error-callback
     (lambda (err)

@@ -334,9 +334,9 @@ You can access the transient menu with common commands via `M-x eca-transient-me
 | Chat: save image at point (or last)           | <kbd>C-c</kbd> <kbd>C-z</kbd> <kbd>s</kbd> |
 | Chat: open transient menu                     | <kbd>C-c</kbd> <kbd>.</kbd>        |
 | Chat: go to settings                          | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
-| Settings: go to chat                          | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
-| Settings: refresh current tab                 | <kbd>g</kbd>                        |
-| Settings: quit                                | <kbd>q</kbd>                        |
+| Settings: close panel, including Global Config | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
+| Settings: refresh current read-only tab        | <kbd>g</kbd>                        |
+| Settings: close panel from a read-only tab     | <kbd>q</kbd> (default `quit-window` binding) |
 | Settings: open transient menu                 | <kbd>C-c</kbd> <kbd>.</kbd>        |
 | MCPs tab: show/hide the details of a server   | <kbd>RET</kbd> / <kbd>TAB</kbd>    |
 | MCPs tab: start, stop, retry or connect       | <kbd>s</kbd>                        |
