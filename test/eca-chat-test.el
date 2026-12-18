@@ -7637,6 +7637,89 @@ named `_buf' when BODY does not use it."
              ,@body)
          (kill-buffer ,chat-buf)))))
 
+(describe "specialized tool call arguments"
+
+  (it "marks a continued agent, not a new one with a subagent chat id"
+    (eca-chat-test--with-accept-batch-chat (session buf)
+      (let ((props '(:summary "explorer: checking tests"
+                     :details (:type "subagent" :subagentChatId "subagent-one"
+                               :model "model" :variant "high" :step 3))))
+        (apply #'eca-chat-test--render-tool-call session buf "toolCalled" "one"
+               :arguments '(:agent "explorer" :task "Check tests") props)
+        (expect (eca-chat-test--label-line "one") :not :to-match "resume")
+        (apply #'eca-chat-test--render-tool-call session buf "toolCalled" "two"
+               :arguments '(:agent "explorer" :activity "checking tests"
+                            :task "Check again" :chat_id "subagent-one"
+                            :model "model" :variant "high" :budget 7)
+               :outputs [(:text "Subagent chat_id: subagent-one\n\nReport")] props)
+        (eca-chat--refresh-subagent-usage-label "two")
+        (expect (eca-chat-test--label-line "two")
+                :to-match "explorer (resumed): checking tests (3 steps)")
+        (eca-chat--expandable-content-toggle "two" t nil)
+        (let ((body (eca-chat-test--block-shown "two")))
+          (expect body :to-match "budget: 7")
+          (expect body :to-match "Report")
+          (expect body :not :to-match "subagent-one\\|chat_id\\|activity:\\|  model:")))))
+
+  (it "does not claim a pending or rejected continuation succeeded"
+    (eca-chat-test--with-accept-batch-chat (session buf)
+      (dolist (type '("toolCallRun" "toolCallRejected"))
+        (eca-chat-test--render-tool-call
+         session buf type "one" :manualApproval (equal type "toolCallRun")
+         :summary "explorer" :arguments '(:agent "explorer" :chat_id "previous")
+         :details '(:type "subagent" :subagentChatId "previous"))
+        (expect (eca-chat-test--label-line "one") :to-match "explorer (resume)"))))
+
+  (it "shows the replacement scope and extra options alongside the diff"
+    (eca-chat-test--with-accept-batch-chat (session buf)
+      (dolist (name '("edit_file" "preview_file_change"))
+        (eca-chat-test--render-tool-call
+         session buf "toolCallRun" name :name name :manualApproval t
+         :arguments '(:path "/a.el" :original_content "old" :new_content "new"
+                      :all_occurrences t :strict nil)
+         :details '(:type "fileChange" :path "/a.el" :diff "-old\n+new"))
+        (let ((body (eca-chat-test--block-shown name)))
+          (expect body :to-match "All occurrences: yes")
+          (expect body :to-match "strict: nil")
+          (expect body :to-match (regexp-quote "-old\n+new"))
+          (expect body :not :to-match "_content:\\|path:\\|all_occurrences:")))))
+
+  (it "shows MCP options but not the file content already in the diff"
+    (eca-chat-test--with-accept-batch-chat (session buf)
+      (eca-chat-test--render-tool-call
+       session buf "toolCalled" "edit" :name "clojure_edit"
+       :arguments '(:file_path "/a.clj" :content "new" :operation "replace")
+       :details '(:type "fileChange" :path "/a.clj" :diff "+new"))
+      (eca-chat--expandable-content-toggle "edit" t nil)
+      (let ((body (eca-chat-test--block-shown "edit")))
+        (expect body :to-match "operation: \"replace\"")
+        (expect body :not :to-match "file_path:\\|content:\\|All occurrences:"))))
+
+  (it "shows explicit timeouts in seconds and keeps new options across updates"
+    (eca-chat-test--with-accept-batch-chat (session buf)
+      (dolist (type '("toolCallRun" "toolCallRunning" "toolCalled"))
+        (eca-chat-test--render-tool-call
+         session buf type "shell" :name "shell_command" :summary "$ make"
+         :arguments '(:command "make" :working_directory "/work" :timeout 1250
+                      :env (:FOO "bar") :retries 0)
+         :details '(:type "shellCommand"))
+        (eca-chat--expandable-content-toggle "shell" t nil)
+        (let ((body (eca-chat-test--block-shown "shell")))
+          (expect body :to-match "in /work\ntimeout: 1.25s")
+          (expect body :to-match "env: (:FOO \"bar\")\n  retries: 0")
+          (expect body :not :to-match "command:\\|working_directory:\\|1250")))))
+
+  (it "does not repeat the Git summary or invent a default timeout"
+    (eca-chat-test--with-accept-batch-chat (session buf)
+      (eca-chat-test--render-tool-call
+       session buf "toolCalled" "git" :name "git" :summary "Git status: files"
+       :arguments '(:command "git status" :operation "status" :summary "files")
+       :details '(:type "shellCommand"))
+      (eca-chat--expandable-content-toggle "git" t nil)
+      (let ((body (eca-chat-test--block-shown "git")))
+        (expect body :to-match "\\$ git status")
+        (expect body :not :to-match "[Aa]rguments:\\|timeout:")))))
+
 (describe "tool call approval buttons"
 
   (it "puts Accept, Always and Reject on one line right under the label"
