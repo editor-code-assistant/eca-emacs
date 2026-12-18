@@ -4,6 +4,8 @@
 ;;; Code:
 (require 'buttercup)
 (require 'eca-chat)
+(require 'eca-chat-test-helpers
+         (expand-file-name "eca-chat-test-helpers" (file-name-directory load-file-name)))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -4326,29 +4328,6 @@ QUESTION is a pending question plist, or (:tool-call-id ID)."
                       :not :to-have-been-called)))
         (kill-buffer buf)))))
 
-(defun eca-chat-test--make-live-render-buffer (content)
-  "Create a render buffer laid out like a real chat: CONTENT then prompt block.
-Mirrors `eca-chat--clear' followed by `eca-chat--insert-prompt-string',
-so the content insertion point sits right before the newline that
-precedes the prompt separator.  Caller must kill the buffer."
-  (let ((buf (generate-new-buffer " *test-chat-live*")))
-    (with-current-buffer buf
-      (insert content "\n")
-      (eca-chat--insert-prompt-string)
-      (setq major-mode 'eca-chat-mode)
-      (setq-local eca-chat--id "chat-1")
-      (setq-local eca-chat-expandable--id->ov (make-hash-table :test 'equal)))
-    buf))
-
-(defun eca-chat-test--render-user-message (buf text id)
-  "Render TEXT as a user message with content id ID into BUF."
-  (with-current-buffer buf
-    (spy-on 'font-lock-ensure)
-    (spy-on 'eca-chat--ensure-prompt-visible)
-    (eca-chat--render-content (make-eca--session) buf "user"
-                              (list :type "text" :text text :contentId id)
-                              nil)))
-
 (defun eca-chat-test--user-face-overlay (buf)
   "Return the overlay painting a user message in BUF, if any."
   (with-current-buffer buf
@@ -4850,6 +4829,24 @@ When FINISH? is non-nil, then its `finished' progress, as live."
         (kill-buffer buf)))))
 
 (describe "eca-chat--add-flag"
+
+  (it "rejects a flag target without prompting or sending a request"
+    (let ((buf (eca-chat-test--make-live-render-buffer "")))
+      (unwind-protect
+          (with-current-buffer buf
+            (eca-chat-test--render-user-message buf "question" "u1")
+            (eca-chat-test--render-flag buf "checkpoint" "f1" "u1")
+            (spy-on 'eca-session :and-return-value 'session)
+            (spy-on 'eca-assert-session-running)
+            (spy-on 'read-string :and-return-value "nested")
+            (spy-on 'eca-api-request-sync)
+            (goto-char (eca-chat-test--block-start buf "f1"))
+            (expect (eca-chat-add-flag) :to-throw 'user-error)
+            (goto-char (point-min))
+            (expect (eca-chat--add-flag 'session "f1") :to-throw 'user-error)
+            (expect 'read-string :not :to-have-been-called)
+            (expect 'eca-api-request-sync :not :to-have-been-called))
+        (kill-buffer buf))))
 
   (it "asks for the flag name and adds it after the block"
     (with-temp-buffer
@@ -8662,21 +8659,6 @@ used.  Caller must kill the buffer."
               (expect 'eca-chat--reopen :to-have-been-called-with session "chat-1" nil)
               (expect (eca-chat-test--history-text buf) :to-equal before)))
         (kill-buffer buf)))))
-
-(defun eca-chat-test--render-flag (buf text id &optional after-id)
-  "Render a flag TEXT with ID into BUF, optionally after AFTER-ID."
-  (with-current-buffer buf
-    (eca-chat--render-content (make-eca--session) buf "system"
-                              (append (list :type "flag" :text text
-                                            :contentId id)
-                                      (when after-id
-                                        (list :afterContentId after-id)))
-                              nil)))
-
-(defun eca-chat-test--block-start (buf id)
-  "Return the start of the expandable block ID in BUF, or nil."
-  (with-current-buffer buf
-    (-some-> (eca-chat--get-expandable-content id) (overlay-start))))
 
 (describe "eca-chat--render-content flag afterContentId"
 

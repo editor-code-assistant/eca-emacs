@@ -142,7 +142,7 @@ Chat
 - `eca-chat-toggle-expandable-block`: Toggle current expandable block at point
 - `eca-chat-expand-all-blocks`: Expand all expandable blocks in current chat
 - `eca-chat-collapse-all-blocks`: Collapse all expandable blocks in current chat
-- `eca-chat-timeline`: Show user prompt history as a timeline
+- `eca-chat-timeline` (`C-c C-S-h` or `⌕` in the chat header): Jump to a loaded flag or message. Type any part of a flag name or message with default Emacs completion. Custom completion styles still apply. In `*Completions*` and Vertico with grouping enabled, flags come first, then your messages, newest first in each group. Long rows show the highlighted match in context. Known times stay on the right (`14:32` today, `1d 14:32` yesterday). Flag previews are for context only. Load older history first to include it in the search.
 - `eca-chat-load-older-history`: Load and prepend the previous (older) page of the chat's history, also reachable via the "Load older messages" link at the top of the chat. Bound to `C-c C-S-o`.
 - `eca-chat-dictate`: Dictate the prompt: tap to record and again to transcribe, or hold to talk; the ECA server transcribes with the provider of the chat's model and the text goes into the prompt, unsent. See [Voice dictation](#voice-dictation). While it records, `eca-chat-dictation-stop` (`RET`) transcribes and `eca-chat-dictation-cancel` (`C-g`) cancels.
 - `eca-chat-talk`: Use whisper.el to send a prompt via voice.

@@ -31,6 +31,8 @@
 
 (require 'evil nil t)
 
+(autoload 'eca-chat-timeline "eca-chat-timeline" nil t)
+
 ;; Variables
 
 (eval-and-compile
@@ -2506,8 +2508,10 @@ after it move back with the text."
   (eca-chat--delete-flag content-id))
 
 (defun eca-chat--add-flag (session content-id)
-  "Ask for a flag name and add it after CONTENT-ID via SESSION.
-CONTENT-ID is the id of any block: a user message, a tool call..."
+  "Ask for a flag name and add it after non-flag block CONTENT-ID via SESSION."
+  (when-let* ((block (eca-chat--get-expandable-content content-id))
+              ((overlay-get block 'eca-chat--flag-text)))
+    (user-error "Cannot flag another flag"))
   (let ((flag-text (read-string "Flag: ")))
     (unless (string-empty-p flag-text)
       (eca-api-request-sync session
@@ -3564,19 +3568,17 @@ the current line, making this predicate true at any end of line)."
     (and prompt-start
          (>= (point) prompt-start))))
 
-(defun eca-chat--header-line-string (session)
-  "Update chat header line for SESSION."
+(defun eca-chat--header-line-options (session)
+  "Return the model, agent, variant and MCP controls for SESSION."
   (when session
     (let ((model-keymap (make-sparse-keymap))
           (agent-keymap (make-sparse-keymap))
           (variant-keymap (make-sparse-keymap))
-          (mcp-keymap (make-sparse-keymap))
-          (gear-keymap (make-sparse-keymap)))
+          (mcp-keymap (make-sparse-keymap)))
       (define-key model-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-model)
       (define-key agent-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-agent)
       (define-key variant-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-variant)
       (define-key mcp-keymap (kbd "<header-line> <mouse-1>") #'eca-mcp-details)
-      (define-key gear-keymap (kbd "<header-line> <mouse-1>") #'eca-settings-open-menu)
       (append
        (list (propertize "model:"
                          'font-lock-face 'eca-chat-option-key-face
@@ -3617,14 +3619,36 @@ the current line, making this predicate true at any end of line)."
                                                summary)
                (propertize summary
                            'pointer 'hand
-                           'keymap mcp-keymap))
-             (propertize
-              " "
-              'display '(space :align-to (- right 2)))
-             (propertize "⚙"
-                         'font-lock-face 'eca-chat-option-key-face
-                         'pointer 'hand
-                         'keymap gear-keymap))))))
+                           'keymap mcp-keymap)))))))
+
+(defun eca-chat--header-timeline-button (options)
+  "Return the timeline button if it fits between OPTIONS and the gear."
+  ;; Don't collect or sort the timeline during redisplay.
+  (when (cl-loop for ov being the hash-values of eca-chat-expandable--id->ov
+                 thereis (and (eq (overlay-buffer ov) (current-buffer))
+                              (or (overlay-get ov 'eca-chat--user-message-id)
+                                  (overlay-get ov 'eca-chat--flag-text))))
+    (let* ((icon (propertize "⌕" 'face '(eca-chat-option-key-face header-line)))
+           (width (eca-chat--string-pixel-width icon))
+           (left (propertize (apply #'concat options) 'face 'header-line)))
+      ;; Two columns for the gear, plus two on each side of the button.
+      (when (<= (+ (eca-chat--string-pixel-width left) width (* 6 (frame-char-width)))
+                (window-body-width nil t))
+        (let ((map (make-sparse-keymap)))
+          (define-key map (kbd "<header-line> <mouse-1>") #'eca-chat-timeline)
+          (list (propertize " " 'display `(space :align-to (- right 4 (,width))))
+                (propertize icon 'keymap map 'pointer 'hand
+                            'help-echo "Search your messages and flags (C-c C-S-h)")))))))
+
+(defun eca-chat--header-line-string (session)
+  "Return the chat header line for SESSION."
+  (when-let* ((options (eca-chat--header-line-options session)))
+    (let ((gear-keymap (make-sparse-keymap)))
+      (define-key gear-keymap (kbd "<header-line> <mouse-1>") #'eca-settings-open-menu)
+      (append options (eca-chat--header-timeline-button options)
+              (list (propertize " " 'display '(space :align-to (- right 2)))
+                    (propertize "⚙" 'font-lock-face 'eca-chat-option-key-face
+                                'pointer 'hand 'keymap gear-keymap))))))
 
 (defun eca-chat--number->friendly-number (n)
   "Format N as `x.yM` for |N| >= 1M, `x.yK` for |N| >= 1K.
@@ -4416,14 +4440,12 @@ are in progress."
     (_ "")))
 
 (defun eca-chat--string-pixel-width (string)
-  "Return the rendered pixel width of STRING for mode-line alignment.
-Honors `display' specs (e.g. the context bar's pixel-width spaces) and
-wide glyphs, unlike `length'.  Uses `string-pixel-width' when
-available, falling back to `string-width' on Emacsen without it."
+  "Return the pixel width of STRING for header and mode line alignment.
+Estimate it from the frame's column width without `string-pixel-width'."
   (cond
    ((string-empty-p string) 0)
    ((fboundp 'string-pixel-width) (string-pixel-width string))
-   (t (string-width string))))
+   (t (* (string-width string) (frame-char-width)))))
 
 (defun eca-chat--mode-line-pixel-width (string)
   "Return the pixel width of STRING when shown in the mode line.
@@ -6594,7 +6616,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                                                 (- (buffer-size) size))))
            (when-let* ((ov (eca-chat--get-expandable-content flag-content-id)))
              (overlay-put ov 'eca-chat--flag-text flag-text)
-             (overlay-put ov 'eca-chat--timestamp (float-time))
+             (overlay-put ov 'eca-chat--flag-after-id after-id)
+             ;; Replaying history tells us no creation time.
+             (when (and after-id (not eca-chat--insertion-point-override)
+                        (not (equal eca-chat--id (eca--session-opening-chat-id session))))
+               (overlay-put ov 'eca-chat--timestamp (float-time)))
              (eca-chat--paint-flag ov))
            (when at-point
              (eca-chat--protect-non-prompt at-point)))))
@@ -7966,10 +7992,12 @@ When ACTIVE is non-nil, show the question prefix; otherwise restore normal."
 ;;;###autoload
 (defun eca-chat-add-flag ()
   "Add a named flag to the current chat.
-The flag is placed after the nearest message block at or before
-point.  Works with any message type (user, tool call, etc)."
+Place it after the nearest message block at or before point.
+A flag cannot mark another flag."
   (interactive)
   (eca-assert-session-running (eca-session))
+  (when (get-char-property (point) 'eca-chat--flag-bar)
+    (user-error "Cannot flag another flag"))
   (let ((nearest-id nil)
         (nearest-pos -1))
     (dolist (ov (overlays-in (point-min) (1+ (point))))
@@ -9150,25 +9178,6 @@ Resteps empty list if session is not running or buffer is not available."
                     messages))))
         messages))))
 
-(defun eca-chat--get-flags (&optional buffer)
-  "Extract all flags from the chat BUFFER.
-If BUFFER is nil, use the last chat buffer from current session.
-Returns a list of plists ordered newest to oldest."
-  (when-let* ((session (eca-session))
-              (chat-buffer (or buffer (eca-chat--get-last-buffer session)))
-              ((buffer-live-p chat-buffer)))
-    (with-current-buffer chat-buffer
-      (let ((flags '()))
-        (dolist (ov (overlays-in (point-min) (point-max)))
-          (when-let* ((flag-text (overlay-get ov 'eca-chat--flag-text))
-                      (start (overlay-start ov)))
-            (push (list :text (concat "🚩️️ " flag-text)
-                        :start start
-                        :timestamp (or (overlay-get ov 'eca-chat--timestamp)
-                                       (float-time)))
-                  flags)))
-        flags))))
-
 (defun eca-chat--select-message-from-completion (prompt)
   "Show completion with user messages using PROMPT.
 Resteps selected message plist or nil if no messages or cancelled."
@@ -9184,34 +9193,6 @@ Resteps selected message plist or nil if no messages or cancelled."
                                (complete-with-action action (hash-table-keys table) string pred)))
                            nil t)))
         (gethash choice table)))))
-
-;;;###autoload
-(defun eca-chat-timeline ()
-  "Navigate to a user message or flag via completion."
-  (interactive)
-  (let* ((messages (or (eca-chat--get-user-messages) '()))
-         (flags (or (eca-chat--get-flags) '()))
-         (all-entries (append messages flags)))
-    (if (null all-entries)
-        (message "No user messages or flags found")
-      (let ((table (make-hash-table :test 'equal)))
-        (dolist (entry (sort all-entries
-                             (lambda (a b) (< (plist-get a :start) (plist-get b :start)))))
-          (puthash (eca-chat--format-message-for-completion entry) entry table))
-        (when-let* ((choice (completing-read
-                             "Timeline: "
-                             (lambda (string pred action)
-                               (if (eq action 'metadata)
-                                   `(metadata (display-sort-function . identity))
-                                 (complete-with-action action (hash-table-keys table) string pred)))
-                             nil t))
-                    (selected (gethash choice table))
-                    (pos (plist-get selected :start))
-                    (chat-buffer (eca-chat--get-last-buffer (eca-session))))
-          (eca-chat--display-buffer chat-buffer)
-          (with-current-buffer chat-buffer
-            (goto-char pos)
-            (recenter)))))))
 
 ;;;###autoload
 (defun eca-chat-clear-prompt ()
