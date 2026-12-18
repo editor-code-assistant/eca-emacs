@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Click `⌕` in the chat header or press `C-c C-S-h` (`eca-chat-timeline`) to search loaded flags and messages. Flags come first, then your messages, newest first in each group. Long rows show the match in context, with known times on the right. Repeated entries are separately selectable. Adding a flag on another flag no longer marks the preceding message.
 - The ⚙ menu in each chat now lists all settings tabs, including Jobs, and opens them for that chat’s workspace. Use `eca-settings-open-menu` from the keyboard. Tabs load on first use. `×`, `C-c C-,` or your `quit-window` binding closes the whole panel without losing unsaved Global Config edits, even across session restarts.
 
 - Tool calls now show when a subagent continues an earlier chat, explicit shell timeouts in seconds, and whether an edit replaces all occurrences. Expanding a subagent, shell command or file change also shows any arguments not already covered by its label, details or diff.
