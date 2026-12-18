@@ -5836,9 +5836,7 @@ auto-allowed or manually approved), coloring commands accordingly."
           (raw-command (or (plist-get args :command) ""))
           (work-dir (plist-get args :working_directory))
           (background (plist-get args :background))
-          (timeout (plist-get args :timeout))
           (handled (append '(:command :working_directory :background)
-                           (when (numberp timeout) '(:timeout))
                            (when (and (equal (plist-get content :name) "git")
                                       (plist-get content :summary))
                              '(:operation :summary))))
@@ -5871,10 +5869,7 @@ auto-allowed or manually approved), coloring commands accordingly."
                         (when background
                           (concat "\n" (propertize (format "background: %s" background)
                                                    'font-lock-face 'eca-chat--tool-call-table-key-face)))
-                        (eca-chat--content-table
-                         `(,@(when (numberp timeout)
-                               `(("timeout" . ,(format "%gs" (/ timeout 1000.0)))))
-                           ,@(eca-chat--extra-argument-rows args handled)))
+                        (eca-chat--content-table (eca-chat--extra-argument-rows args handled))
                         (when (and output-text (not (string-empty-p output-text)))
                           (concat "\n" (eca-chat--content-table `(("Output" . ,output-text))))))))
     (eca-chat--update-expandable-content

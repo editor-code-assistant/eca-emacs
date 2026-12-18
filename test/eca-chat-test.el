@@ -7692,7 +7692,7 @@ named `_buf' when BODY does not use it."
         (expect body :to-match "operation: \"replace\"")
         (expect body :not :to-match "file_path:\\|content:\\|All occurrences:"))))
 
-  (it "shows explicit timeouts in seconds and keeps new options across updates"
+  (it "keeps shell argument values unchanged across updates"
     (eca-chat-test--with-accept-batch-chat (session buf)
       (dolist (type '("toolCallRun" "toolCallRunning" "toolCalled"))
         (eca-chat-test--render-tool-call
@@ -7702,11 +7702,11 @@ named `_buf' when BODY does not use it."
          :details '(:type "shellCommand"))
         (eca-chat--expandable-content-toggle "shell" t nil)
         (let ((body (eca-chat-test--block-shown "shell")))
-          (expect body :to-match "in /work\ntimeout: 1.25s")
-          (expect body :to-match "env: (:FOO \"bar\")\n  retries: 0")
-          (expect body :not :to-match "command:\\|working_directory:\\|1250")))))
+          (expect body :to-match "in /work")
+          (expect body :to-match "timeout: 1250\n  env: (:FOO \"bar\")\n  retries: 0")
+          (expect body :not :to-match "command:\\|working_directory:")))))
 
-  (it "does not repeat the Git summary or invent a default timeout"
+  (it "does not repeat the Git summary"
     (eca-chat-test--with-accept-batch-chat (session buf)
       (eca-chat-test--render-tool-call
        session buf "toolCalled" "git" :name "git" :summary "Git status: files"
@@ -7715,7 +7715,7 @@ named `_buf' when BODY does not use it."
       (eca-chat--expandable-content-toggle "git" t nil)
       (let ((body (eca-chat-test--block-shown "git")))
         (expect body :to-match "\\$ git status")
-        (expect body :not :to-match "[Aa]rguments:\\|timeout:")))))
+        (expect body :not :to-match "[Aa]rguments:")))))
 
 (describe "tool call approval buttons"
 
