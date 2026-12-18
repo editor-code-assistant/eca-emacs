@@ -38,6 +38,36 @@ window shows back its previous buffer."
   (execute-kbd-macro (kbd keys))
   (-elem-index (window-buffer (selected-window)) buffers))
 
+(describe "eca-settings-open-menu"
+  (before-each
+    (spy-on 'eca-session :and-return-value (make-eca--session :id 1))
+    (spy-on 'eca-settings))
+
+  (it "opens Jobs from the header popup"
+    (let ((eca-settings--tabs nil))
+      (eca-settings-register-tab "mcps" "MCPs" nil nil)
+      (eca-settings-register-tab "jobs" "⚡ Jobs" nil nil)
+      (spy-on 'display-popup-menus-p :and-return-value t)
+      (spy-on 'x-popup-menu :and-call-fake
+              (lambda (_event menu) (cdr (assoc "⚡ Jobs" (cdadr menu)))))
+      (eca-settings-open-menu t)
+      (expect 'eca-settings :to-have-been-called-with "jobs")))
+
+  (it "offers a newly registered tab by label in the minibuffer"
+    (let ((eca-settings--tabs nil))
+      (eca-settings-register-tab "extra" "Extra settings" nil nil)
+      (spy-on 'completing-read :and-call-fake
+              (lambda (_prompt choices &rest _)
+                (car (all-completions "Extra" choices))))
+      (eca-settings-open-menu)
+      (expect 'eca-settings :to-have-been-called-with "extra")))
+
+  (it "opens nothing when the popup is dismissed"
+    (spy-on 'display-popup-menus-p :and-return-value t)
+    (spy-on 'x-popup-menu :and-return-value nil)
+    (eca-settings-open-menu t)
+    (expect 'eca-settings :not :to-have-been-called)))
+
 (describe "eca-settings tab switching"
 
   (it "binds C-x <left>/<right> in settings buffers"

@@ -332,6 +332,22 @@ Optional TAB-KEY focuses a specific tab."
         (select-window (get-buffer-window buf))))
       (eca-settings--force-tab-line-update))))
 
+(defun eca-settings-open-menu (&optional event)
+  "Choose a settings tab from the chat header menu.
+With mouse EVENT, use a popup when available, else the minibuffer."
+  (interactive (list (when (mouse-event-p last-input-event)
+                       last-input-event)))
+  (eca-assert-session-running (eca-session))
+  (let* ((items (mapcar (lambda (tab)
+                          (cons (plist-get tab :label) (plist-get tab :key)))
+                        eca-settings--tabs))
+         (key (if (and event (display-popup-menus-p))
+                  (x-popup-menu event (list "Settings" (cons "Settings" items)))
+                (let ((label (completing-read "Open settings: " items nil t)))
+                  (cdr (assoc label items))))))
+    (when key
+      (eca-settings key))))
+
 (defun eca-settings-exit (session)
   "Kill all settings buffers for SESSION."
   (dolist (tab eca-settings--tabs)

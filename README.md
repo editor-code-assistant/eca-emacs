@@ -97,7 +97,8 @@ Server / process
   resume a closed chat (`R`), refresh (`g`) and quit (`q`). When
   `eca-buttons-allow-mouse` is enabled, clicking the workspace text
   folds/unfolds it and clicking a chat switches to it
-- `eca-settings`: Open the centralized settings panel (MCP servers, and more in the future)
+- `eca-settings`: Open the settings panel
+- `eca-settings-open-menu`: Choose a settings tab (MCPs, Jobs, Providers or Global Config), also available from the ⚙ in the chat header
 - `eca-mcp-toggle-server`: Filter MCP servers and start, stop, or connect one
 - `eca-open-global-config`: Open ECA global config file
 

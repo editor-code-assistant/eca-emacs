@@ -3576,7 +3576,7 @@ the current line, making this predicate true at any end of line)."
       (define-key agent-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-agent)
       (define-key variant-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-variant)
       (define-key mcp-keymap (kbd "<header-line> <mouse-1>") #'eca-mcp-details)
-      (define-key gear-keymap (kbd "<header-line> <mouse-1>") #'eca-mcp-open-menu)
+      (define-key gear-keymap (kbd "<header-line> <mouse-1>") #'eca-settings-open-menu)
       (append
        (list (propertize "model:"
                          'font-lock-face 'eca-chat-option-key-face
