@@ -6709,6 +6709,9 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                    (pcase eca-chat-tool-call-prepare-throttle
                      ('all t)
                      ('smart (or (= current-count 0)
+                                 ;; The complete call waits for earlier ones,
+                                 ;; no update follows soon.
+                                 (equal argsText "")
                                  (= (mod current-count eca-chat-tool-call-prepare-update-interval) 0))))))
              ;; Always count and accumulate the arguments.  Appending
              ;; only conses the chunk: the arguments are joined when the
