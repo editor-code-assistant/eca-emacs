@@ -2753,6 +2753,93 @@ ROOTS are the workspace roots."
         (eca-chat-mode)
         (expect (local-variable-p 'markdown-list-item-bullets) :to-be nil)))))
 
+(defun eca-chat-test--insert-history (&rest texts)
+  "Insert TEXTS before the prompt; a cons (header . TEXT) is a header."
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (goto-char (eca-chat--content-insertion-point))
+      (dolist (text texts)
+        (if (consp text)
+            (insert (propertize (cdr text)
+                                'eca-chat-user-message-header t))
+          (insert text))))))
+
+(defun eca-chat-test--code-p (needle)
+  "Non-nil when the first NEEDLE in the buffer is in a fenced code block."
+  (save-excursion
+    (goto-char (point-min))
+    (search-forward needle)
+    (get-text-property (match-beginning 0) 'markdown-gfm-code)))
+
+(describe "eca-chat code fence scan"
+  (it "finds the start of the turn before a position"
+    (with-temp-buffer
+      (insert "before\n")
+      (let ((header (point)))
+        (insert (propertize "You  12:00\n" 'eca-chat-user-message-header t)
+                "reply\n")
+        (expect (eca-chat--turn-start (point-max)) :to-be header)
+        (expect (eca-chat--turn-start (1+ header)) :to-be header)
+        (expect (eca-chat--turn-start 3) :to-be nil))))
+
+  (it "narrows markdown syntax propertizing to the current turn"
+    (with-temp-buffer
+      (let ((eca--chat-init-session (make-eca--session))
+            (eca--chat-init-skip-welcome t)
+            seen)
+        (eca-chat-mode)
+        (eca-chat-test--insert-history "old turn\n"
+                                       '(header . "You  12:00\n")
+                                       "new reply\n")
+        (let ((header (save-excursion
+                        (goto-char (point-min))
+                        (search-forward "You  12:00")
+                        (line-beginning-position)))
+              (beg (save-excursion
+                     (goto-char (point-min))
+                     (search-forward "new reply")
+                     (match-beginning 0))))
+          (setq-local eca-chat--syntax-propertize-function
+                      (lambda (_beg _end)
+                        (push (point-min) seen)))
+          (funcall syntax-propertize-function beg (point-max))
+          (expect seen :to-equal (list header))
+          (expect (point-min) :to-be 1)))))
+
+  (it "keeps a fence of an earlier turn out of the later turns"
+    (with-temp-buffer
+      (let ((eca--chat-init-session (make-eca--session))
+            (eca--chat-init-skip-welcome t))
+        (eca-chat-mode)
+        (eca-chat-test--insert-history "```\nunclosed\n")
+        (funcall syntax-propertize-function (point-min)
+                 (eca-chat--content-insertion-point))
+        (let ((beg (eca-chat--content-insertion-point)))
+          ;; The fence below opens a block of its own: closing the
+          ;; earlier one would make this turn's text code.
+          (eca-chat-test--insert-history '(header . "You  12:00\n")
+                                         "plain answer\n```\n")
+          (funcall syntax-propertize-function beg
+                   (eca-chat--content-insertion-point)))
+        (expect (eca-chat-test--code-p "plain answer") :to-be nil))))
+
+  (it "still continues a fence streamed in chunks within a turn"
+    (with-temp-buffer
+      (let ((eca--chat-init-session (make-eca--session))
+            (eca--chat-init-skip-welcome t))
+        (eca-chat-mode)
+        (eca-chat-test--insert-history '(header . "You  12:00\n")
+                                       "```\nfirst chunk\n")
+        (funcall syntax-propertize-function (point-min)
+                 (eca-chat--content-insertion-point))
+        (let ((beg (eca-chat--content-insertion-point)))
+          (eca-chat-test--insert-history "second chunk\n```\nafter\n")
+          (funcall syntax-propertize-function beg
+                   (eca-chat--content-insertion-point)))
+        (expect (eca-chat-test--code-p "first chunk") :to-be-truthy)
+        (expect (eca-chat-test--code-p "second chunk") :to-be-truthy)
+        (expect (eca-chat-test--code-p "after") :to-be nil)))))
+
 (describe "eca-chat prompt fontification guard"
   (it "keeps prompt markdown after-change extension enabled by default"
     (with-temp-buffer

@@ -492,12 +492,33 @@ Set this to nil if typing in large ECA chat buffers is slow."
         (min end prompt-start)
       end)))
 
+(defun eca-chat--turn-start (pos)
+  "Start of the line of the last user message header at or before POS.
+Nil when no user message header precedes POS."
+  (let* ((prop 'eca-chat-user-message-header)
+         (at (if (get-text-property pos prop)
+                 pos
+               (previous-single-property-change pos prop))))
+    (when (and at (not (get-text-property at prop)))
+      (setq at (1- at)))
+    (when (and at (>= at (point-min)) (get-text-property at prop))
+      (save-excursion
+        (goto-char at)
+        (line-beginning-position)))))
+
 (defun eca-chat--syntax-propertize (beg end)
-  "Apply syntax properties from BEG to END, respecting prompt settings."
+  "Apply syntax properties from BEG to END, respecting prompt settings.
+Markdown looks back for an unclosed code fence before BEG, scanning
+the text properties up to the beginning of the buffer: in a long chat,
+every chunk streamed in scanned the whole history.  A fence never
+spans a user message header, so the scan stops at the one before BEG."
   (let ((fontify-end (eca-chat--fontification-history-end end)))
     (when (and eca-chat--syntax-propertize-function
                (< beg fontify-end))
-      (funcall eca-chat--syntax-propertize-function beg fontify-end))))
+      (save-restriction
+        (when-let* ((turn-start (eca-chat--turn-start beg)))
+          (narrow-to-region turn-start (point-max)))
+        (funcall eca-chat--syntax-propertize-function beg fontify-end)))))
 
 (defun eca-chat--font-lock-extend-region-function (beg end old-len)
   "Extend Markdown font-lock region from BEG to END with OLD-LEN."

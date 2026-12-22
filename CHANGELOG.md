@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bugfix: streaming into a long chat slowed Emacs down more and more: for each chunk, markdown looked back for an unclosed code fence through the text properties of the whole history, to the beginning of the buffer. It now looks back only to the user message that starts the turn, as a fence never spans one, so the cost no longer grows with the chat. A fence left open in an earlier turn also no longer pairs with a fence of a later turn, which made the text of that turn code. Typing in the prompt of a long chat scans less too (#333).
 - Click `⌕` in the chat header or press `C-c C-S-h` (`eca-chat-timeline`) to search loaded flags and messages. Flags come first, then your messages, newest first in each group. Long rows show the match in context, with known times on the right. Repeated entries are separately selectable. Adding a flag on another flag no longer marks the preceding message.
 - The ⚙ menu in each chat now lists all settings tabs, including Jobs, and opens them for that chat’s workspace. Use `eca-settings-open-menu` from the keyboard. Tabs load on first use. `×`, `C-c C-,` or your `quit-window` binding closes the whole panel without losing unsaved Global Config edits, even across session restarts.
 
