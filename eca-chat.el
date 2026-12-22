@@ -2497,6 +2497,8 @@ after it move back with the text."
       (remhash content-id eca-chat-expandable--id->ov)
       ;; Its bar evaporates with its text.
       (delete-region start end)
+      ;; The blocks around it may stack now.
+      (eca-chat--expandable-restack-before start)
       (eca-chat--shift-saved-positions end (- start end)))))
 
 (defun eca-chat--remove-flag (session content-id)
@@ -3495,8 +3497,7 @@ characters as part of the URL."
 
       ;; check is inside a expandable text
       ((eca-chat--expandable-content-at-point)
-       (let ((ov (eca-chat--expandable-content-at-point)))
-         (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id))))
+       (eca-chat--expandable-toggle-at-point (eca-chat--expandable-content-at-point)))
 
       ;; follow markdown link [text](url) or a bare URL, even when the URL
       ;; is wrapped in emphasis like **https://...** (face is then a list,
@@ -3538,7 +3539,7 @@ characters as part of the URL."
    ;; expandable toggle
    ((eca-chat--expandable-content-at-point)
     (eca-chat--allow-write
-     (eca-chat--expandable-content-toggle (overlay-get (eca-chat--expandable-content-at-point) 'eca-chat--expandable-content-id))))
+     (eca-chat--expandable-toggle-at-point (eca-chat--expandable-content-at-point))))
 
    ;; context completion
    ((and (eca-chat--prompt-context-field-ov)
@@ -6536,7 +6537,7 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 (eca-chat--add-expandable-content
                  block-id
                  (propertize msg-text 'font-lock-face 'eca-chat-user-messages-face)
-                 "")
+                 "" nil nil t)
                 (when-let* ((ov (eca-chat--get-expandable-content block-id)))
                   (overlay-put ov 'eca-chat--user-message-id content-id)
                   (overlay-put ov 'eca-chat--timestamp time)
@@ -6620,7 +6621,7 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                (eca-chat--add-expandable-content
                 flag-content-id
                 (eca-chat--flag-line session flag-content-id flag-text)
-                "" nil at-point))
+                "" nil at-point t))
              (when at-point
                (eca-chat--shift-saved-positions at-point
                                                 (- (buffer-size) size))))
@@ -7109,6 +7110,8 @@ prepended region explicitly.  Callers are expected to re-apply
         (let ((pos (marker-position m)))
           (eca-chat--with-overlays-pushed-past pos
             (eca-chat--ensure-empty-line-before pos)))
+        ;; The last block of the page may stack with the one below.
+        (eca-chat--expandable-restack-before (marker-position m))
         (let ((end (marker-position m)))
           (font-lock-ensure start end)
           (eca-chat--align-tables start)
