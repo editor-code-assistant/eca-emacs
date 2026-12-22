@@ -2802,11 +2802,66 @@ ROOTS are the workspace roots."
         (expect (eca-chat--turn-start (1+ header)) :to-be header)
         (expect (eca-chat--turn-start 3) :to-be nil))))
 
-  (it "narrows markdown syntax propertizing to the current turn"
+  (it "finds the end of the turn after a position"
+    (with-temp-buffer
+      (insert "before\n")
+      (let ((first (point)))
+        (insert (propertize "You  12:00\n" 'eca-chat-user-message-header t)
+                "reply\n")
+        (let ((second (point)))
+          (insert (propertize "You  12:01\n" 'eca-chat-user-message-header t)
+                  "reply\n")
+          (expect (eca-chat--turn-end (point-min) (point-max)) :to-be first)
+          (expect (eca-chat--turn-end first (point-max)) :to-be second)
+          (expect (eca-chat--turn-end (+ first 3) (point-max)) :to-be second)
+          (expect (eca-chat--turn-end first (1- second)) :to-be (1- second))
+          (expect (eca-chat--turn-end second (point-max)) :to-be (point-max))))))
+
+  (it "tells the current turn as messages come, go and move"
+    (let ((buf (eca-chat-test--make-live-render-buffer "")))
+      (unwind-protect
+          (with-current-buffer buf
+            (let ((block (lambda (id) (eca-chat-test--block-start buf id)))
+                  (turn (lambda ()
+                          (eca-chat--turn-start
+                           (eca-chat--content-insertion-point)))))
+              (eca-chat-test--render-user-message buf "first" "u1")
+              (expect (funcall turn) :to-equal (funcall block "u1"))
+              ;; An older page, right at the header of the turn.
+              (let ((eca-chat--insertion-point-override
+                     (copy-marker (funcall block "u1") t)))
+                (eca-chat--with-overlays-pushed-past (funcall block "u1")
+                  (eca-chat-test--render-user-message buf "older" "u0")))
+              (expect (funcall block "u0") :to-be-less-than (funcall block "u1"))
+              (expect (funcall turn) :to-equal (funcall block "u1"))
+              (eca-chat-test--render-user-message buf "second" "u2")
+              (expect (funcall turn) :to-equal (funcall block "u2"))
+              (expect (eca-chat--turn-start (1- (funcall block "u2")))
+                      :to-equal (funcall block "u1"))
+              ;; A rollback.
+              (eca-chat--truncate-from "u2")
+              (expect (funcall turn) :to-equal (funcall block "u1"))
+              (eca-chat-test--render-user-message buf "third" "u3")
+              (expect (funcall turn) :to-equal (funcall block "u3"))))
+        (kill-buffer buf))))
+
+  (it "doesn't scan the current turn for its header"
+    (let ((buf (eca-chat-test--make-live-render-buffer "")))
+      (unwind-protect
+          (with-current-buffer buf
+            (eca-chat-test--render-user-message buf "question" "u1")
+            (spy-on 'previous-single-property-change :and-call-through)
+            (expect (eca-chat--turn-start (point-max))
+                    :to-equal (eca-chat-test--block-start buf "u1"))
+            (expect 'previous-single-property-change
+                    :not :to-have-been-called))
+        (kill-buffer buf))))
+
+  (it "only narrows the look for an open fence to the turn"
     (with-temp-buffer
       (let ((eca--chat-init-session (make-eca--session))
             (eca--chat-init-skip-welcome t)
-            seen)
+            fence-scans other-scans)
         (eca-chat-mode)
         (eca-chat-test--insert-history "old turn\n"
                                        '(header . "You  12:00\n")
@@ -2819,12 +2874,32 @@ ROOTS are the workspace roots."
                      (goto-char (point-min))
                      (search-forward "new reply")
                      (match-beginning 0))))
-          (setq-local eca-chat--syntax-propertize-function
-                      (lambda (_beg _end)
-                        (push (point-min) seen)))
+          (spy-on 'markdown-find-previous-prop :and-call-fake
+                  (lambda (&rest _)
+                    (push (point-min) fence-scans)
+                    nil))
+          ;; It calls `syntax-ppss', whose cache for narrowed buffers is
+          ;; the one of `eca-chat--fontify-region'.
+          (spy-on 'markdown-syntax-propertize-comments :and-call-fake
+                  (lambda (&rest _) (push (point-min) other-scans)))
           (funcall syntax-propertize-function beg (point-max))
-          (expect seen :to-equal (list header))
+          (expect (delete-dups fence-scans) :to-equal (list header))
+          (expect other-scans :to-equal (list 1))
+          ;; Markdown calls it directly on edits at the end of the
+          ;; buffer, as when typing in the prompt (#333).
+          (setq fence-scans nil)
+          (markdown-syntax-propertize beg (point-max))
+          (expect (delete-dups fence-scans) :to-equal (list header))
           (expect (point-min) :to-be 1)))))
+
+  (it "leaves other markdown buffers alone"
+    (with-temp-buffer
+      (gfm-mode)
+      (insert "```\nopen\n"
+              (propertize "You  12:00\n" 'eca-chat-user-message-header t))
+      (syntax-propertize (point-max))
+      (goto-char (point-max))
+      (expect (markdown-find-previous-block) :to-be-truthy)))
 
   (it "keeps a fence of an earlier turn out of the later turns"
     (with-temp-buffer
@@ -2842,6 +2917,40 @@ ROOTS are the workspace roots."
           (funcall syntax-propertize-function beg
                    (eca-chat--content-insertion-point)))
         (expect (eca-chat-test--code-p "plain answer") :to-be nil))))
+
+  (it "keeps it out of a user message, propertized from the line above it"
+    (with-temp-buffer
+      (let ((eca--chat-init-session (make-eca--session))
+            (eca--chat-init-skip-welcome t))
+        (eca-chat-mode)
+        (eca-chat-test--insert-history "```\nunclosed\n")
+        (funcall syntax-propertize-function (point-min)
+                 (eca-chat--content-insertion-point))
+        (let ((beg (eca-chat--content-insertion-point)))
+          ;; The blank line comes with the message.
+          (eca-chat-test--insert-history "\n" '(header . "You  12:00\n")
+                                         "question\n```\npasted\n```\nthanks\n")
+          (funcall syntax-propertize-function beg
+                   (eca-chat--content-insertion-point)))
+        (expect (eca-chat-test--code-p "question") :to-be nil)
+        (expect (eca-chat-test--code-p "pasted") :to-be-truthy)
+        (expect (eca-chat-test--code-p "thanks") :to-be nil))))
+
+  (it "keeps it out of the later turns propertized along with it"
+    ;; As after expanding a block above them.
+    (with-temp-buffer
+      (let ((eca--chat-init-session (make-eca--session))
+            (eca--chat-init-skip-welcome t))
+        (eca-chat-mode)
+        (eca-chat-test--insert-history
+         "```\nunclosed\n\n"
+         '(header . "You  12:00\n") "answer\n```\nblock\n```\nafter\n\n"
+         '(header . "You  12:01\n") "next answer\n")
+        (funcall syntax-propertize-function (point-min) (point-max))
+        (expect (eca-chat-test--code-p "answer") :to-be nil)
+        (expect (eca-chat-test--code-p "block") :to-be-truthy)
+        (expect (eca-chat-test--code-p "after") :to-be nil)
+        (expect (eca-chat-test--code-p "next answer") :to-be nil))))
 
   (it "still continues a fence streamed in chunks within a turn"
     (with-temp-buffer

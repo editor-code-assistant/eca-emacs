@@ -500,38 +500,81 @@ BUFFER until the first look, and is nil outside of a pass, see
         (min end prompt-start)
       end)))
 
+(defvar-local eca-chat--turn-header nil
+  "Marker at the header of the last user message of the chat.
+It starts the current turn, see `eca-chat--turn-start'.")
+
 (defun eca-chat--turn-start (pos)
   "Start of the line of the last user message header at or before POS.
-Nil when no user message header precedes POS."
+Nil when no user message header precedes POS.  In the current turn,
+`eca-chat--turn-header' tells it: looking for the header would scan
+the turn, which can be most of the chat, for each chunk streamed in."
+  (let ((prop 'eca-chat-user-message-header)
+        (header eca-chat--turn-header))
+    (if (and header
+             (marker-position header)
+             (<= (point-min) header pos)
+             ;; A rollback deletes the header but leaves the marker.
+             (get-text-property header prop))
+        (marker-position header)
+      (let ((at (if (get-text-property pos prop)
+                    pos
+                  (previous-single-property-change pos prop))))
+        (when (and at (not (get-text-property at prop)))
+          (setq at (1- at)))
+        (when (and at (>= at (point-min)) (get-text-property at prop))
+          (save-excursion
+            (goto-char at)
+            (line-beginning-position)))))))
+
+(defun eca-chat--turn-end (pos limit)
+  "Return the start of the first user message header after POS.
+Return LIMIT when there is none before it."
   (let* ((prop 'eca-chat-user-message-header)
-         (at (if (get-text-property pos prop)
-                 pos
-               (previous-single-property-change pos prop))))
-    (when (and at (not (get-text-property at prop)))
-      (setq at (1- at)))
-    (when (and at (>= at (point-min)) (get-text-property at prop))
-      (save-excursion
-        (goto-char at)
-        (line-beginning-position)))))
+         (next (next-single-property-change pos prop nil limit)))
+    ;; From inside a header, the first change is its own end.
+    (if (and (< next limit)
+             (not (get-text-property next prop)))
+        (next-single-property-change next prop nil limit)
+      next)))
 
 (defun eca-chat--syntax-propertize (beg end)
   "Apply syntax properties from BEG to END, respecting prompt settings.
-Markdown looks back for an unclosed code fence before BEG, scanning
-the text properties up to the beginning of the buffer: in a long chat,
-every chunk streamed in scanned the whole history.  A fence never
-spans a user message header, so the scan stops at the one before BEG."
+One turn at a time: a code fence left open in a turn would otherwise
+pair with one of a later turn, making the text between them code."
   (let ((fontify-end (eca-chat--fontification-history-end end)))
     (when (and eca-chat--syntax-propertize-function
                (< beg fontify-end))
       ;; These properties tell the comments and code blocks, where there
       ;; are no code spans: look for the spans again once they're set.
       (let ((eca-chat--code-spans nil))
-        (save-restriction
-          (when-let* ((turn-start (eca-chat--turn-start beg)))
-            (narrow-to-region turn-start (point-max)))
-          (funcall eca-chat--syntax-propertize-function beg fontify-end)))
+        (while (< beg fontify-end)
+          (let ((turn-end (eca-chat--turn-end beg fontify-end)))
+            (funcall eca-chat--syntax-propertize-function beg turn-end)
+            (setq beg turn-end))))
       (when eca-chat--code-spans
         (setq eca-chat--code-spans (list (car eca-chat--code-spans)))))))
+
+(defun eca-chat--find-previous-block-a (orig)
+  "Look for a code fence left open in the turn of point only.
+ORIG is `markdown-find-previous-block'.  It scans the text properties
+back to the beginning of the chat, for each chunk streamed in and each
+character typed in the prompt (#333), while a fence never spans a user
+message header.
+
+Narrow this search only, not all of markdown's propertizing: Emacs has
+a single `syntax-ppss' cache for narrowed buffers, the one of the last
+narrowing.  `eca-chat--fontify-region' narrows too, so each of them
+would drop the cache of the other and parse the whole turn again."
+  (let ((turn-start (and (derived-mode-p 'eca-chat-mode)
+                         (eca-chat--turn-start (point)))))
+    (save-restriction
+      (when turn-start
+        (narrow-to-region turn-start (point-max)))
+      (funcall orig))))
+
+(advice-add 'markdown-find-previous-block :around
+            #'eca-chat--find-previous-block-a)
 
 (defun eca-chat--font-lock-extend-region-function (beg end old-len)
   "Extend Markdown font-lock region from BEG to END with OLD-LEN."
@@ -2456,6 +2499,7 @@ Recovery path for a corrupted prompt block (see #305)."
   (setq-local eca-chat--queued-prompt nil)
   (setq-local eca-chat--welcome-shown nil)
   (setq-local eca-chat--last-user-message-pos nil)
+  (setq-local eca-chat--turn-header nil)
   (setq-local eca-chat--history-before-cursor nil)
   (setq-local eca-chat--history-after-cursor nil)
   (setq-local eca-chat--history-compaction-cursor nil)
@@ -6470,7 +6514,11 @@ starts the block, so a rollback to the message removes it too."
       ;; The label overlay is empty, so it stays at the header start.
       (goto-char start)
       (eca-chat--insert (eca-chat--user-message-header session content-id text time)
-                        "\n"))))
+                        "\n")
+      ;; Older history pages go above the current turn, maybe right at
+      ;; its header, which the marker then has to follow.
+      (unless eca-chat--insertion-point-override
+        (setq-local eca-chat--turn-header (copy-marker start t))))))
 
 (defun eca-chat--paint-user-message (ov-label)
   "Paint the user message of OV-LABEL and its header.
