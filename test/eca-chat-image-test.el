@@ -578,26 +578,48 @@ That is scaled down to fit its max width and height."
         (expect (eca-chat--image-max-height 100) :to-equal 100)
         (expect (eca-chat--image-max-height nil) :to-equal 200)))
 
+    (it "is a block, an empty line apart from the text around it"
+      (eca-chat-image-test--with-chat
+        (eca-chat--add-text-content "Here:")
+        (let ((ov (eca-chat-image-test--render-image)))
+          (eca-chat--add-text-content "After.")
+          (expect (buffer-substring-no-properties (point-min) (overlay-start ov))
+                  :to-match "\\`Here:\n\nImage · PNG[^\n]*\n\\'")
+          ;; The overlay stays on the image char only.
+          (expect (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))
+                  :to-equal " ")
+          (expect (buffer-substring-no-properties (overlay-end ov) (+ (overlay-end ov) 9))
+                  :to-equal "\n\nAfter.\n"))))
+
     (it "falls back to text in frames without images"
       (spy-on 'display-graphic-p :and-return-value nil)
       (eca-chat-image-test--with-chat
+        (eca-chat--add-text-content "Here:")
         (eca-chat-image-test--render-image)
+        (eca-chat--add-text-content "After.")
         (expect (eca-chat--last-image-overlay) :to-be nil)
-        (expect (buffer-string) :to-match "\\[Image: image/png, 14 bytes\\]")
+        (expect (buffer-string)
+                :to-match "\\`Here:\n\n\\[Image: image/png, 14 bytes\\]\n\nAfter\\.\n")
         (expect (text-property-any (point-min) (point-max)
                                    'eca-chat-image-header t)
                 :to-be nil)))
 
-    (it "falls back to text inside subagent blocks"
-      (spy-on 'eca-chat--update-expandable-content)
+    (it "keeps the text fallback apart from what is around it in subagent blocks"
       (eca-chat-image-test--with-chat
-        (eca-chat--render-image-content (eca-chat-image-test--image-content)
-                                        "tool-1")
-        (expect (eca-chat--last-image-overlay) :to-be nil)
-        (expect (car (spy-calls-args-for 'eca-chat--update-expandable-content 0))
-                :to-equal "tool-1")
-        (expect (nth 2 (spy-calls-args-for 'eca-chat--update-expandable-content 0))
-                :to-match "\\[Image: image/png, 14 bytes\\]")))
+        (eca-chat--add-expandable-content
+         "tool-1" (propertize "Subagent" 'font-lock-face 'eca-chat-subagent-tool-call-label-face) "")
+        (eca-chat--update-expandable-content "tool-1" nil "Look:" t)
+        (eca-chat--render-image-content (eca-chat-image-test--image-content) "tool-1")
+        (eca-chat--add-expandable-content "child-1" "Child" "" "tool-1")
+        (eca-chat--render-image-content (eca-chat-image-test--image-content) "tool-1")
+        (eca-chat--update-expandable-content "tool-1" nil "Done." t)
+        (eca-chat--expandable-content-toggle "tool-1" t nil)
+        (let ((ov (overlay-get (eca-chat--get-expandable-content "tool-1")
+                               'eca-chat--expandable-content-ov-content)))
+          (expect (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))
+                  :to-equal (concat "Look:\n\n[Image: image/png, 14 bytes]\n\n"
+                                    "Child\n\n[Image: image/png, 14 bytes]\n\n"
+                                    "Done.\n")))))
 
     (it "goes away with its text, e.g. on a rollback"
       (eca-chat-image-test--with-chat

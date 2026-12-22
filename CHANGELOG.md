@@ -3,6 +3,10 @@
 ## Unreleased
 
 - Scrolling through chats with images is faster. Emacs shrank each image again every time it drew it, smoothing it, which with Cairo, e.g. on PGTK, took most of each redisplay that showed large screenshots. PNG and JPEG images, the ones the assistant sends and the thumbnails of image mentions, now come wrapped in an SVG, which Emacs renders at the size they show at once, when it loads it: redrawing compact screenshots took about 10 times less time, thumbnails 20 times less. Other images, images over 4 MB, JPEG images with Exif metadata and Emacs builds without SVG support show as before.
+- One blank line now separates chat blocks, so text, notices, images and the compaction label no longer glue to their neighbors.
+- Closed tool calls, thoughts and hooks next to each other stack without blank lines; open ones keep theirs, and empty ones keep their bar.
+- Bugfix: copying an answer that ends with a table copied it without the table.
+- Show the sources an answer cites (`🌐`) once each in a list under the answer, and open them on a click like other links.
 - Click `⌕` in the chat header or press `C-c C-S-h` (`eca-chat-timeline`) to search loaded flags and messages. Flags come first, then your messages, newest first in each group. Long rows show the match in context, with known times on the right. Repeated entries are separately selectable. Adding a flag on another flag no longer marks the preceding message.
 - The ⚙ menu in each chat now lists all settings tabs, including Jobs, and opens them for that chat’s workspace. Use `eca-settings-open-menu` from the keyboard. Tabs load on first use. `×`, `C-c C-,` or your `quit-window` binding closes the whole panel without losing unsaved Global Config edits, even across session restarts.
 
