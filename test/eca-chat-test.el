@@ -755,6 +755,26 @@ around rendering applies, as when the chat window is selected."
             (expect (gethash "tool-1" eca-chat--tool-call-prepare-content-cache)
                     :to-be nil))
         (eca-chat--tool-call-elapsed-stop-all)
+        (kill-buffer buf))))
+
+  (it "shows a waiting call at once, with its label and all its arguments"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session))
+          (eca-chat-tool-call-prepare-throttle 'smart))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (pcase-dolist (`(,summary ,text) '(("Preparing" "c0,")
+                                               ("Preparing" "c1,")
+                                               ("Waiting: Git commit" "")))
+              (eca-chat-test--receive
+               session buf (append (eca-chat-test--tool-call-content
+                                    "toolCallPrepare" "tool-1")
+                                   (list :summary summary :argumentsText text))))
+            (expect (eca-chat--expandable-text-string
+                     (eca-chat-test--block-text "tool-1"))
+                    :to-equal "c0,c1,")
+            (goto-char (eca-chat-test--label-start "tool-1"))
+            (expect (thing-at-point 'line t) :to-match "Waiting: Git commit"))
         (kill-buffer buf)))))
 
 (describe "eca-chat--with-point-preserved"
