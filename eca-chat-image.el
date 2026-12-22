@@ -23,6 +23,7 @@
 ;; Forward declarations for eca-chat.el core
 (declare-function eca-chat--insert "eca-chat")
 (declare-function eca-chat--content-insertion-point "eca-chat")
+(declare-function eca-chat--ensure-empty-line-before "eca-chat")
 (declare-function eca-chat--add-text-content "eca-chat")
 (declare-function eca-chat--action-button "eca-chat")
 (declare-function eca-chat--protect-non-prompt "eca-chat")
@@ -234,17 +235,15 @@ IMAGE-CONTENT is a plist with `:mediaType' and `:base64' keys."
     (eca-chat--create-inline-image binary image-type height)))
 
 (defun eca-chat--image-fallback-string (image-content)
-  "Return the textual fallback string for IMAGE-CONTENT.
+  "Return the textual fallback line for IMAGE-CONTENT, without newline.
 Used on TTY frames, for unsupported image formats, and inside
 subagent expandable blocks where overlays cannot ride along."
   (let* ((media-type (plist-get image-content :mediaType))
          (b64 (plist-get image-content :base64))
          (bytes (if b64 (length (base64-decode-string b64)) 0)))
-    (concat "\n"
-            (propertize (format "[Image: %s, %d bytes]"
-                                (or media-type "unknown") bytes)
-                        'font-lock-face 'eca-chat-system-messages-face)
-            "\n")))
+    (propertize (format "[Image: %s, %d bytes]"
+                        (or media-type "unknown") bytes)
+                'font-lock-face 'eca-chat-system-messages-face)))
 
 ;;;; Finding inline images
 
@@ -576,40 +575,39 @@ Otherwise a textual placeholder is shown.
 When PARENT-TOOL-CALL-ID is non-nil the content is appended into
 that expandable tool-call block; expandable content stores its body
 as a plain string, so overlays would not survive — for that path we
-always use the textual fallback."
+always use the textual fallback.
+Either way the image is a block, with an empty line on each side."
   (let* ((height (eca-chat--image-initial-height))
          (image (and (not parent-tool-call-id)
                      (eca-chat--build-inline-image image-content height))))
-    (cond
-     (image
-      (save-excursion
-        (goto-char (eca-chat--content-insertion-point))
-        ;; Empty until its image char is inserted, under the header
-        ;; whose buttons need it.
-        (let ((ov (make-overlay (point) (point))))
-          (overlay-put ov 'eca-chat-image t)
-          (overlay-put ov 'eca-chat-image-media-type
-                       (plist-get image-content :mediaType))
-          (overlay-put ov 'eca-chat-image-bytes
-                       (length (image-property image :data)))
-          (overlay-put ov 'eca-chat-image-height height)
-          (overlay-put ov 'display image)
-          (eca-chat--insert "\n" (eca-chat--image-header ov) "\n")
-          (let ((image-start (point)))
-            (eca-chat--insert " \n")
-            (move-overlay ov image-start (1+ image-start)))
-          ;; Gone with its image char, e.g. on a rollback.
-          (overlay-put ov 'evaporate t)
-          (overlay-put ov 'mouse-face 'highlight)
-          (overlay-put ov 'help-echo #'eca-chat--image-help-echo)
-          (overlay-put ov 'keymap (eca-chat--inline-image-keymap ov)))))
-     (parent-tool-call-id
-      (eca-chat--update-expandable-content
-       parent-tool-call-id nil
-       (eca-chat--image-fallback-string image-content) t))
-     (t
-      (eca-chat--add-text-content
-       (eca-chat--image-fallback-string image-content))))))
+    (if parent-tool-call-id
+        (eca-chat--append-expandable-paragraph
+         parent-tool-call-id (eca-chat--image-fallback-string image-content))
+      (eca-chat--ensure-empty-line-before (eca-chat--content-insertion-point))
+      (if image
+          (save-excursion
+            (goto-char (eca-chat--content-insertion-point))
+            ;; Empty until its image char is inserted, under the header
+            ;; whose buttons need it.
+            (let ((ov (make-overlay (point) (point))))
+              (overlay-put ov 'eca-chat-image t)
+              (overlay-put ov 'eca-chat-image-media-type
+                           (plist-get image-content :mediaType))
+              (overlay-put ov 'eca-chat-image-bytes
+                           (length (image-property image :data)))
+              (overlay-put ov 'eca-chat-image-height height)
+              (overlay-put ov 'display image)
+              (eca-chat--insert (eca-chat--image-header ov) "\n")
+              (let ((image-start (point)))
+                (eca-chat--insert " \n\n")
+                (move-overlay ov image-start (1+ image-start)))
+              ;; Gone with its image char, e.g. on a rollback.
+              (overlay-put ov 'evaporate t)
+              (overlay-put ov 'mouse-face 'highlight)
+              (overlay-put ov 'help-echo #'eca-chat--image-help-echo)
+              (overlay-put ov 'keymap (eca-chat--inline-image-keymap ov))))
+        (eca-chat--add-text-content
+         (concat (eca-chat--image-fallback-string image-content) "\n\n"))))))
 
 (defun eca-chat--image-file-p (path)
   "Return non-nil when PATH has an image file extension."

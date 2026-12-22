@@ -25,6 +25,7 @@
 (defvar eca-chat--tool-call-argument-value-face)
 (declare-function eca-chat--insert "eca-chat")
 (declare-function eca-chat--content-insertion-point "eca-chat")
+(declare-function eca-chat--ensure-empty-line-before "eca-chat")
 (declare-function eca-chat--protect-non-prompt "eca-chat")
 
 ;;;; Macros
@@ -243,12 +244,15 @@ without text property intervals, which are costly to copy."
     (eca-chat--expandable-text-length text)))
 
 (defun eca-chat--expandable-closing-line (ov-content)
-  "Return the newline closing the content of OV-CONTENT when opened.
-It carries the bar of the block down to the empty line it ends with,
-unless `eca-chat-expandable-block-arrows'."
-  (if eca-chat-expandable-block-arrows
-      "\n"
-    (eca-chat--expandable-content-indented ov-content "\n")))
+  "Return the newline to insert at point, ending the content of OV-CONTENT.
+It carries the bar of the block, unless
+`eca-chat-expandable-block-arrows'."
+  (propertize (if eca-chat-expandable-block-arrows
+                  "\n"
+                (eca-chat--expandable-content-indented ov-content "\n"))
+              'eca-chat--expandable-closing t
+              ;; Else each streamed chunk would run the markdown matchers.
+              'eca-no-fontify (get-text-property (1- (point)) 'eca-no-fontify)))
 
 (defun eca-chat--expandable-content-indented (ov-content string &optional total-length)
   "Return STRING with the content indent of OV-CONTENT as `line-prefix'.
@@ -1001,7 +1005,15 @@ NESTED-PROPS is a plist with :parent-id and :label-indent for nested blocks."
           (icons (eca-chat--make-expandable-icons icon-face label-indent bar-face)))
     (save-excursion
       (goto-char (overlay-end parent-content-ov))
-      (unless (bolp) (eca-chat--insert "\n"))
+      ;; An empty line before the child, with the bar of the parent.
+      (unless (= (point) (overlay-start parent-content-ov))
+        (let ((start (point))
+              (indent (overlay-get parent-content-ov
+                                   'eca-chat--expandable-content-indent)))
+          (goto-char (eca-chat--ensure-empty-line-before start))
+          (add-text-properties start (point)
+                               (list 'line-prefix indent 'wrap-prefix indent))
+          (eca-chat--expandable-paint-content parent-ov start (point))))
       (eca-chat--insert-expandable-block id label content
                                          (car icons) (cdr icons)
                                          (concat label-indent
@@ -1048,6 +1060,16 @@ blocks are removed too."
   "Return all child specs from SEGMENTS."
   (-filter (lambda (seg) (eq 'child (plist-get seg :type))) segments))
 
+(defun eca-chat--append-expandable-paragraph (id string)
+  "Append STRING to the content of block ID, with an empty line on each side."
+  (let* ((ov-label (eca-chat--get-expandable-content id))
+         (segments (and ov-label (overlay-get ov-label 'eca-chat--expandable-content-segments)))
+         ;; A nested block already ends with an empty line.
+         (after-text? (> (or (eca-chat--expandable-content-length id) 0)
+                         (length (eca-chat--segments-total-text segments)))))
+    (eca-chat--update-expandable-content
+     id nil (concat (when after-text? "\n\n") string "\n\n") t)))
+
 (defun eca-chat--add-expandable-content (id label content &optional parent-id at-point)
   "Add LABEL to the chat current position for ID as a interactive text.
 When expanded, shows CONTENT.
@@ -1090,8 +1112,10 @@ the default content insertion point."
              (icon-face (get-text-property 0 'font-lock-face label))
              (bar-face (eca-chat--expandable-bar-face label))
              (icons (eca-chat--make-expandable-icons icon-face nil bar-face)))
-        (goto-char start-point)
-        (unless (bolp) (eca-chat--insert "\n"))
+        (if at-point
+            (progn (goto-char at-point)
+                   (unless (bolp) (eca-chat--insert "\n")))
+          (goto-char (eca-chat--ensure-empty-line-before start-point)))
         (eca-chat--insert-expandable-block id label content
                                            (car icons) (cdr icons)
                                            (eca-chat--expandable-line-prefix bar-face))))))
@@ -1182,15 +1206,25 @@ in parent."
                           ov-content content
                           (eca-chat--expandable-text-length text))))
               (if append-content?
-                  (let ((insert-start (overlay-end ov-content)))
+                  ;; Before the closing line: one insertion per chunk.
+                  (let* ((end (overlay-end ov-content))
+                         (closing? (and (> end (overlay-start ov-content))
+                                        (get-text-property (1- end) 'eca-chat--expandable-closing)))
+                         (insert-start (if closing? (1- end) end)))
                     (goto-char insert-start)
                     (eca-chat--insert delta)
+                    (cond
+                     ((and closing? (bolp)) (delete-region (point) (1+ (point))))
+                     ((not (or closing? (bolp)))
+                      (eca-chat--insert (eca-chat--expandable-closing-line ov-content))))
                     (eca-chat--expandable-paint-content
                      ov-label insert-start (overlay-end ov-content)))
                 (progn
                   (delete-region (overlay-start ov-content) (overlay-end ov-content))
                   (goto-char (overlay-start ov-content))
                   (eca-chat--insert delta)
+                  (unless (bolp)
+                    (eca-chat--insert (eca-chat--expandable-closing-line ov-content)))
                   (eca-chat--expandable-paint-content
                    ov-label (overlay-start ov-content) (overlay-end ov-content)))))))
         ;; When nested, sync the updated label back to parent's child spec
@@ -1220,13 +1254,8 @@ in parent."
                   (if append-content?
                       (eca-chat--expandable-text-append text content)
                     (eca-chat--expandable-text-replace text content)))
-              (let ((child-spec (list :type 'child :id id :label label
-                                      :content (eca-chat--expandable-text-create content)
-                                      :icon-face (get-text-property 0 'font-lock-face label))))
-                (overlay-put parent-ov 'eca-chat--expandable-content-segments
-                             (append segments (list child-spec)))
-                (when (overlay-get parent-ov 'eca-chat--expandable-content-toggle)
-                  (eca-chat--render-nested-block parent-ov child-spec))))))
+              ;; Keeps the text of the parent before the new child.
+              (eca-chat--add-expandable-content id label content parent-id))))
       ;; Top-level: create the block so toolCallRun et al. don't
       ;; silently lose content when no toolCallPrepare preceded them.
       (eca-chat--add-expandable-content id label (or content "")))))
@@ -1287,13 +1316,11 @@ If FORCE? decide to CLOSE? or not."
                         ;; Insert any trailing text not yet captured in segments
                         (when (and trailing-text (not (string-empty-p trailing-text)))
                           (eca-chat--insert (eca-chat--expandable-content-indented
-                                             ov-content trailing-text (length content))))
-                        (eca-chat--insert (eca-chat--expandable-closing-line ov-content)))
-                    ;; Legacy path: no segments, insert content then children
-                    (eca-chat--insert (eca-chat--expandable-content-indented ov-content content)
-                                      (eca-chat--expandable-closing-line ov-content))
-                    (dolist (child-spec children)
-                      (eca-chat--render-nested-block ov-label child-spec))))
+                                             ov-content trailing-text (length content)))))
+                    (eca-chat--insert (eca-chat--expandable-content-indented ov-content content)))
+                  (goto-char (overlay-end ov-content))
+                  (unless (bolp)
+                    (eca-chat--insert (eca-chat--expandable-closing-line ov-content))))
                 (overlay-put ov-content 'face
                              (eca-chat--expandable-block-face
                               (overlay-get ov-content 'eca-chat--expandable-block-nested)
