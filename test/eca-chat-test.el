@@ -7284,9 +7284,53 @@ PROPS override the ones of `eca-chat-test--tool-call-content'."
                       :to-be-truthy)))
         (kill-buffer buf))))
 
-  (it "leaves out the bar of blocks without content to expand"
+  (it "keeps the bar of blocks without content to expand, without a chevron"
     (let ((buf (eca-chat-test--make-render-buffer))
-          (session (make-eca--session)))
+          (session (make-eca--session))
+          (lines-up (lambda (plain icon nth)
+                      ;; The bar and the label in the same columns.
+                      (dolist (graphic? '(t nil))
+                        (expect (eca-chat-test--prefix-width
+                                 plain (eca-chat-test--bar-index plain nth) graphic?)
+                                :to-equal (eca-chat-test--prefix-width
+                                           icon (eca-chat-test--bar-index icon nth) graphic?))
+                        (expect (eca-chat-test--prefix-width plain (length plain) graphic?)
+                                :to-equal (eca-chat-test--prefix-width
+                                           icon (length icon) graphic?))))))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-assistant
+             session buf (list :type "reasonStarted" :id "r1"))
+            (let ((plain (eca-chat-test--label-prefix "r1")))
+              (expect (eca-chat-test--chevron plain) :to-be nil)
+              (expect (eca-chat-test--bar-face plain) :to-be 'eca-chat-reason-label-face)
+              (eca-chat-test--render-assistant
+               session buf (list :type "reasonText" :id "r1" :text "Hmm."))
+              (let ((icon (eca-chat-test--label-prefix "r1")))
+                (expect (eca-chat-test--chevron icon) :to-equal "›")
+                (funcall lines-up plain icon 0)))
+            ;; Nested, after the bar of its parent.
+            (eca-chat-test--subagent-block "sub-1")
+            (eca-chat--expandable-content-toggle "sub-1" t nil)
+            (eca-chat-test--render-assistant
+             session buf (list :type "reasonStarted" :id "r2") "sub-1")
+            (let ((plain (eca-chat-test--label-prefix "r2")))
+              (expect (eca-chat-test--chevron plain) :to-be nil)
+              (expect (eca-chat-test--bar-face plain)
+                      :to-be 'eca-chat-subagent-tool-call-bar-face)
+              (expect (eca-chat-test--bar-face plain 1) :to-be 'eca-chat-reason-label-face)
+              (eca-chat-test--render-assistant
+               session buf (list :type "reasonText" :id "r2" :text "Hmm.") "sub-1")
+              (let ((icon (eca-chat-test--label-prefix "r2")))
+                (expect (substring-no-properties icon) :to-equal "▍ › ▍ ")
+                (funcall lines-up plain icon 1))))
+        (kill-buffer buf))))
+
+  (it "leaves out the bar of blocks without content to expand without chevrons"
+    ;; The bar is then what tells which blocks expand.
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session))
+          (eca-chat-expandable-block-chevrons nil))
       (unwind-protect
           (eca-chat--with-current-buffer buf
             (eca-chat-test--render-assistant
@@ -7295,21 +7339,8 @@ PROPS override the ones of `eca-chat-test--tool-call-content'."
             (expect (eca-chat-test--label-prefix "r1") :to-be nil)
             (eca-chat-test--render-assistant
              session buf (list :type "reasonText" :id "r1" :text "Hmm."))
-            (expect (substring-no-properties (eca-chat-test--label-prefix "r1"))
-                    :to-equal " ▍ ")
-            ;; Nested, it lines up with the text of its parent.
-            (eca-chat-test--subagent-block "sub-1")
-            (eca-chat--expandable-content-toggle "sub-1" t nil)
-            (eca-chat-test--render-assistant
-             session buf (list :type "reasonStarted" :id "r2") "sub-1")
-            (let ((prefix (eca-chat-test--label-prefix "r2")))
-              (expect (substring-no-properties prefix) :to-equal "▍  ")
-              (expect (eca-chat-test--bar-face prefix)
-                      :to-be 'eca-chat-subagent-tool-call-bar-face))
-            (eca-chat-test--render-assistant
-             session buf (list :type "reasonText" :id "r2" :text "Hmm.") "sub-1")
-            (expect (substring-no-properties (eca-chat-test--label-prefix "r2"))
-                    :to-equal "▍ › ▍ "))
+            (expect (eca-chat-test--bar-index (eca-chat-test--label-prefix "r1"))
+                    :to-equal 0))
         (kill-buffer buf)))))
 
 ;; ---------------------------------------------------------------------------
@@ -7442,7 +7473,8 @@ In a graphic frame when GRAPHIC?, else in a terminal."
           (eca-chat--with-current-buffer buf
             (eca-chat-test--render-assistant
              session buf (list :type "reasonStarted" :id "r1"))
-            (expect (eca-chat-test--label-prefix "r1") :to-be nil)
+            (expect (eca-chat-test--chevron (eca-chat-test--label-prefix "r1"))
+                    :to-be nil)
             (eca-chat-test--subagent-block "sub-1")
             (eca-chat--expandable-content-toggle "sub-1" t nil)
             (eca-chat-test--render-assistant

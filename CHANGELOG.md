@@ -3,7 +3,7 @@
 ## Unreleased
 
 - One blank line now separates chat blocks, so text, notices, images and the compaction label no longer glue to their neighbors.
-- Tool calls, thoughts and hooks next to each other now stack without blank lines. An open one, or one waiting for approval, keeps the blank line after it.
+- Closed tool calls, thoughts and hooks next to each other stack without blank lines; open ones keep theirs, and empty ones keep their bar.
 - Click `⌕` in the chat header or press `C-c C-S-h` (`eca-chat-timeline`) to search loaded flags and messages. Flags come first, then your messages, newest first in each group. Long rows show the match in context, with known times on the right. Repeated entries are separately selectable. Adding a flag on another flag no longer marks the preceding message.
 - The ⚙ menu in each chat now lists all settings tabs, including Jobs, and opens them for that chat’s workspace. Use `eca-settings-open-menu` from the keyboard. Tabs load on first use. `×`, `C-c C-,` or your `quit-window` binding closes the whole panel without losing unsaved Global Config edits, even across session restarts.
 

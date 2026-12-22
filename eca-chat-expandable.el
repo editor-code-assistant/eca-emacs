@@ -83,8 +83,8 @@ call faces, and the color of the label for other blocks.  When
 non-nil, the label of these blocks starts with
 `eca-chat-expandable-block-open-symbol' or
 `eca-chat-expandable-block-close-symbol' instead, in the color of the
-label.  Either way, blocks without content to expand show neither, and
-user messages and flags keep their bar."
+label.  Blocks without content to expand show no chevron or arrow, and
+their bar only with chevrons.  User messages and flags keep their bar."
   :type 'boolean
   :group 'eca)
 
@@ -92,7 +92,8 @@ user messages and flags keep their bar."
   "Whether a chevron before their bar tells blocks expand.
 It points right on collapsed blocks, see
 `eca-chat-expandable-block-collapsed-chevron', and down on expanded
-ones, see `eca-chat-expandable-block-expanded-chevron'.  Top-level
+ones, see `eca-chat-expandable-block-expanded-chevron'.  Blocks
+without content to expand show their bar without one.  Top-level
 blocks show it in the left margin of the chat, one column wide, and
 nested blocks in the indent of their parent.  Clicking it expands or
 collapses the block.  Has no effect with
@@ -675,19 +676,21 @@ Top-level blocks show their chevron there, see
           (eca-chat--expandable-content-toggle id))
       (mouse-set-point event))))
 
-(defun eca-chat--expandable-plain-prefix (&optional label-prefix)
+(defun eca-chat--expandable-plain-prefix (&optional label-prefix bar-face)
   "Return the label prefix of a block without content to expand.
-It shows no bar, as the bar tells which blocks expand, and lines up
-with the text around it: that is LABEL-PREFIX, what the lines of the
-parent of a nested block start with, or nothing.  With
-`eca-chat-expandable-block-arrows', a nested label gets spaces in
-place of the arrow instead, lining up with the labels of the blocks
-around it."
-  (if eca-chat-expandable-block-arrows
-      (when label-prefix
-        (concat label-prefix
-                (make-string (length eca-chat-expandable-block-open-symbol) ?\s)))
-    label-prefix))
+LABEL-PREFIX is what the lines of the parent of a nested block start
+with, or nil.  The block shows its bar in BAR-FACE only with
+`eca-chat-expandable-block-chevrons', as else the bar tells which
+blocks expand.  With `eca-chat-expandable-block-arrows', a nested
+label gets spaces in place of the arrow."
+  (cond
+   (eca-chat-expandable-block-arrows
+    (when label-prefix
+      (concat label-prefix
+              (make-string (length eca-chat-expandable-block-open-symbol) ?\s))))
+   (eca-chat-expandable-block-chevrons
+    (concat label-prefix (eca-chat--expandable-bar bar-face)))
+   (t label-prefix)))
 
 (defun eca-chat--expandable-label-prefix (ov-label has-content? open?)
   "Return the `line-prefix' of the label line of block OV-LABEL.
@@ -718,7 +721,7 @@ out the window again for nothing."
         (overlay-put ov-label 'eca-chat--expandable-content-open-icon (car icons))
         (overlay-put ov-label 'eca-chat--expandable-content-close-icon (cdr icons))
         (overlay-put ov-label 'eca-chat--expandable-content-plain-prefix
-                     (eca-chat--expandable-plain-prefix label-indent))
+                     (eca-chat--expandable-plain-prefix label-indent bar-face))
         (when-let* ((ov-content (overlay-get ov-label 'eca-chat--expandable-content-ov-content)))
           (overlay-put ov-content 'eca-chat--expandable-content-indent
                        (concat label-indent (eca-chat--expandable-line-prefix bar-face))))
@@ -1056,7 +1059,7 @@ NESTED-PROPS is a plist with :parent-id and :label-indent for nested blocks."
       (overlay-put ov-label 'eca-chat--expandable-content-icon-face
                    (list (get-text-property 0 'font-lock-face label) bar-face))
       (overlay-put ov-label 'eca-chat--expandable-content-plain-prefix
-                   (eca-chat--expandable-plain-prefix label-indent)))
+                   (eca-chat--expandable-plain-prefix label-indent bar-face)))
     ;; Buttons of the label, like approvals, keep their own keymap.
     (eca-chat--insert (eca-chat--propertize-unset
                        (eca-chat--propertize-only-first-word label
