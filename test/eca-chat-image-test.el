@@ -578,26 +578,48 @@ That is scaled down to fit its max width and height."
         (expect (eca-chat--image-max-height 100) :to-equal 100)
         (expect (eca-chat--image-max-height nil) :to-equal 200)))
 
+    (it "is a block, an empty line apart from the text around it"
+      (eca-chat-image-test--with-chat
+        (eca-chat--add-text-content "Here:")
+        (let ((ov (eca-chat-image-test--render-image)))
+          (eca-chat--add-text-content "After.")
+          (expect (buffer-substring-no-properties (point-min) (overlay-start ov))
+                  :to-match "\\`Here:\n\nImage · PNG[^\n]*\n\\'")
+          ;; The overlay stays on the image char only.
+          (expect (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))
+                  :to-equal " ")
+          (expect (buffer-substring-no-properties (overlay-end ov) (+ (overlay-end ov) 9))
+                  :to-equal "\n\nAfter.\n"))))
+
     (it "falls back to text in frames without images"
       (spy-on 'display-graphic-p :and-return-value nil)
       (eca-chat-image-test--with-chat
+        (eca-chat--add-text-content "Here:")
         (eca-chat-image-test--render-image)
+        (eca-chat--add-text-content "After.")
         (expect (eca-chat--last-image-overlay) :to-be nil)
-        (expect (buffer-string) :to-match "\\[Image: image/png, 14 bytes\\]")
+        (expect (buffer-string)
+                :to-match "\\`Here:\n\n\\[Image: image/png, 14 bytes\\]\n\nAfter\\.\n")
         (expect (text-property-any (point-min) (point-max)
                                    'eca-chat-image-header t)
                 :to-be nil)))
 
-    (it "falls back to text inside subagent blocks"
-      (spy-on 'eca-chat--update-expandable-content)
+    (it "keeps the text fallback apart from what is around it in subagent blocks"
       (eca-chat-image-test--with-chat
-        (eca-chat--render-image-content (eca-chat-image-test--image-content)
-                                        "tool-1")
-        (expect (eca-chat--last-image-overlay) :to-be nil)
-        (expect (car (spy-calls-args-for 'eca-chat--update-expandable-content 0))
-                :to-equal "tool-1")
-        (expect (nth 2 (spy-calls-args-for 'eca-chat--update-expandable-content 0))
-                :to-match "\\[Image: image/png, 14 bytes\\]")))
+        (eca-chat--add-expandable-content
+         "tool-1" (propertize "Subagent" 'font-lock-face 'eca-chat-subagent-tool-call-label-face) "")
+        (eca-chat--update-expandable-content "tool-1" nil "Look:" t)
+        (eca-chat--render-image-content (eca-chat-image-test--image-content) "tool-1")
+        (eca-chat--add-expandable-content "child-1" "Child" "" "tool-1")
+        (eca-chat--render-image-content (eca-chat-image-test--image-content) "tool-1")
+        (eca-chat--update-expandable-content "tool-1" nil "Done." t)
+        (eca-chat--expandable-content-toggle "tool-1" t nil)
+        (let ((ov (overlay-get (eca-chat--get-expandable-content "tool-1")
+                               'eca-chat--expandable-content-ov-content)))
+          (expect (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))
+                  :to-equal (concat "Look:\n\n[Image: image/png, 14 bytes]\n\n"
+                                    "Child\n\n[Image: image/png, 14 bytes]\n\n"
+                                    "Done.\n")))))
 
     (it "goes away with its text, e.g. on a rollback"
       (eca-chat-image-test--with-chat
@@ -801,6 +823,155 @@ That is scaled down to fit its max width and height."
         (expect (eca-chat--resolve-image-max-width) :to-equal 800)
         (spy-on 'frame-pixel-width :and-return-value 500)
         (expect (eca-chat--resolve-image-max-width) :to-equal 500)))))
+
+;;; Images shrunk once
+
+(defconst eca-chat-image-test--png
+  (concat (unibyte-string #x89 ?P ?N ?G ?\r ?\n #x1a ?\n 0 0 0 13)
+          "IHDR"
+          (unibyte-string 0 0 #x0b #xb8 0 0 #x07 #x08 8 2 0 0 0))
+  "The start of a PNG image 3000 pixels wide and 1800 tall.")
+
+(defun eca-chat-image-test--jpeg (&optional exif)
+  "Return the start of a JPEG image 1280 pixels wide and 900 tall.
+With EXIF non-nil, it has Exif metadata."
+  (concat (unibyte-string #xff #xd8)
+          (if exif
+              (unibyte-string #xff #xe1 0 16 ?E ?x ?i ?f 0 0 0 0 0 0 0 0 0 0)
+            (unibyte-string #xff #xe0 0 16 ?J ?F ?I ?F 0 1 1 0 0 1 0 1 0 0))
+          (unibyte-string #xff #xc0 0 17 8 #x03 #x84 #x05 #x00 3
+                          1 #x22 0 2 #x11 1 3 #x11 1)))
+
+(defun eca-chat-image-test--svg-of (data type size)
+  "Return the start of the SVG that shows the image DATA of TYPE.
+SIZE is the (WIDTH . HEIGHT) of the image."
+  (format (concat "<svg xmlns=\"http://www.w3.org/2000/svg\""
+                  " xmlns:xlink=\"http://www.w3.org/1999/xlink\""
+                  " width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">"
+                  "<image width=\"%d\" height=\"%d\""
+                  " preserveAspectRatio=\"none\""
+                  " xlink:href=\"data:image/%s;base64,%s\"/></svg>")
+          (car size) (cdr size) (car size) (cdr size) (car size) (cdr size)
+          type (base64-encode-string data t)))
+
+(describe "images shrunk once"
+  (before-each
+    (spy-on 'image-type-available-p :and-return-value t)
+    (spy-on 'create-image :and-call-fake #'eca-chat-image-test--fake-create-image))
+
+  (describe "eca-chat--image-native-size"
+    (it "reads the size of PNG and JPEG images from their header"
+      (expect (eca-chat--image-native-size eca-chat-image-test--png 'png)
+              :to-equal '(3000 . 1800))
+      (expect (eca-chat--image-native-size (eca-chat-image-test--jpeg) 'jpeg)
+              :to-equal '(1280 . 900)))
+
+    (it "tells nothing of JPEG images with Exif metadata"
+      (expect (eca-chat--image-native-size (eca-chat-image-test--jpeg t) 'jpeg)
+              :to-be nil))
+
+    (it "tells nothing of other or broken images"
+      (expect (eca-chat--image-native-size "GIF89a\1\0\1\0" 'gif) :to-be nil)
+      (expect (eca-chat--image-native-size
+               (substring eca-chat-image-test--png 0 20) 'png)
+              :to-be nil)
+      (expect (eca-chat--image-native-size "fake-png-bytes" 'png) :to-be nil)
+      (expect (eca-chat--image-native-size
+               (substring (eca-chat-image-test--jpeg) 0 24) 'jpeg)
+              :to-be nil)))
+
+  (describe "eca-chat--create-image"
+    (it "wraps PNG and JPEG images in an SVG of their size"
+      (let* ((spec (eca-chat--create-image eca-chat-image-test--png 'png
+                                           :max-width 600 :max-height 300))
+             (type (image-property spec :type)))
+        (expect type :to-be 'svg)
+        (expect (image-property spec :data)
+                :to-equal (eca-chat-image-test--svg-of
+                           eca-chat-image-test--png 'png '(3000 . 1800)))
+        (expect (image-property spec :max-width) :to-equal 600)
+        (expect (image-property spec :max-height) :to-equal 300))
+      (let* ((jpeg (eca-chat-image-test--jpeg))
+             (spec (eca-chat--create-image jpeg 'jpeg :max-width 600)))
+        (expect (image-property spec :data)
+                :to-equal (eca-chat-image-test--svg-of
+                           jpeg 'jpeg '(1280 . 900)))))
+
+    (it "keeps the plain image of other types and of broken images"
+      (let* ((spec (eca-chat--create-image "fake-png-bytes" 'png
+                                           :max-width 600))
+             (type (image-property spec :type)))
+        (expect type :to-be 'png)
+        (expect (image-property spec :data) :to-equal "fake-png-bytes")))
+
+    (it "keeps the plain image of images too large for librsvg"
+      (let* ((eca-chat--image-svg-max-bytes 10)
+             (spec (eca-chat--create-image eca-chat-image-test--png 'png))
+             (type (image-property spec :type)))
+        (expect type :to-be 'png)))
+
+    (it "keeps the plain image without SVG support"
+      (spy-on 'image-type-available-p :and-call-fake
+              (lambda (type) (not (eq type 'svg))))
+      (let* ((spec (eca-chat--create-image eca-chat-image-test--png 'png))
+             (type (image-property spec :type)))
+        (expect type :to-be 'png))))
+
+  (describe "thumbnails"
+    (it "wrap PNG files in an SVG"
+      (let ((file (eca-chat-image-test--image-file)))
+        (let ((coding-system-for-write 'no-conversion))
+          (write-region eca-chat-image-test--png nil file nil 'silent))
+        (let* ((spec (eca-chat--image-thumbnail file))
+               (type (image-property spec :type)))
+          (expect type :to-be 'svg)
+          (expect (image-property spec :max-width)
+                  :to-equal eca-chat-image-thumbnail-size)
+          (expect (image-property spec :ascent) :to-be 'center))))
+
+    (it "load other files from their path"
+      (let ((file (eca-chat-image-test--image-file)))
+        (eca-chat--image-thumbnail file)
+        (expect 'create-image :to-have-been-called-with
+                file nil nil
+                :max-width eca-chat-image-thumbnail-size
+                :max-height eca-chat-image-thumbnail-size
+                :ascent 'center))))
+
+  (describe "inline images"
+    (before-each
+      (spy-on 'eca-session :and-return-value (make-eca--session))
+      (spy-on 'display-graphic-p :and-return-value t)
+      (spy-on 'display-images-p :and-return-value t)
+      (spy-on 'image-size :and-call-fake #'eca-chat-image-test--fake-image-size)
+      (spy-on 'eca-chat--resolve-image-max-width :and-return-value 600)
+      (spy-on 'eca-info))
+
+    (it "keep the original image to size, zoom and save it"
+      (eca-chat-image-test--with-chat
+        (eca-chat--render-image-content
+         (list :type "image" :mediaType "image/png"
+               :base64 (base64-encode-string eca-chat-image-test--png))
+         nil)
+        (let* ((ov (eca-chat--last-image-overlay))
+               (svg (eca-chat-image-test--svg-of
+                     eca-chat-image-test--png 'png '(3000 . 1800)))
+               (file (eca-chat-image-test--image-file)))
+          (expect (image-property (overlay-get ov 'display) :data)
+                  :to-equal svg)
+          (expect (eca-chat-image-test--header ov) :to-match "· 29 B ")
+          ;; Expanding wraps the original again, not the SVG.
+          (eca-chat-image-toggle-size ov)
+          (expect (eca-chat-image-test--max-height ov) :to-be nil)
+          (expect (image-property (overlay-get ov 'display) :data)
+                  :to-equal svg)
+          (spy-on 'read-file-name :and-return-value file)
+          (eca-chat-save-image-at-point ov)
+          (expect (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally file)
+                    (buffer-string))
+                  :to-equal eca-chat-image-test--png))))))
 
 (provide 'eca-chat-image-test)
 ;;; eca-chat-image-test.el ends here

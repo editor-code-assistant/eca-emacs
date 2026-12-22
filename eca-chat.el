@@ -484,6 +484,14 @@ Set this to nil if typing in large ECA chat buffers is slow."
 (defvar-local eca-chat--syntax-propertize-function nil
   "Original syntax propertizer wrapped by ECA chat.")
 
+(defvar eca-chat--code-spans nil
+  "Code spans of the paragraph last looked at in a font-lock pass.
+A list (BUFFER BEG END SPANS REJECTED): the chat being fontified, the
+bounds of the paragraph, a vector of the match data of its code spans,
+in order, and the match data left once no more are found.  It only has
+BUFFER until the first look, and is nil outside of a pass, see
+`eca-chat--fontify-region' and `eca-chat--inline-code-at-pos-a'.")
+
 (defun eca-chat--fontification-history-end (end)
   "Return END clipped at the prompt when prompt fontification is nil."
   (if eca-chat-fontify-prompt
@@ -515,10 +523,15 @@ spans a user message header, so the scan stops at the one before BEG."
   (let ((fontify-end (eca-chat--fontification-history-end end)))
     (when (and eca-chat--syntax-propertize-function
                (< beg fontify-end))
-      (save-restriction
-        (when-let* ((turn-start (eca-chat--turn-start beg)))
-          (narrow-to-region turn-start (point-max)))
-        (funcall eca-chat--syntax-propertize-function beg fontify-end)))))
+      ;; These properties tell the comments and code blocks, where there
+      ;; are no code spans: look for the spans again once they're set.
+      (let ((eca-chat--code-spans nil))
+        (save-restriction
+          (when-let* ((turn-start (eca-chat--turn-start beg)))
+            (narrow-to-region turn-start (point-max)))
+          (funcall eca-chat--syntax-propertize-function beg fontify-end)))
+      (when eca-chat--code-spans
+        (setq eca-chat--code-spans (list (car eca-chat--code-spans)))))))
 
 (defun eca-chat--font-lock-extend-region-function (beg end old-len)
   "Extend Markdown font-lock region from BEG to END with OLD-LEN."
@@ -542,6 +555,22 @@ spans a user message header, so the scan stops at the one before BEG."
               (markdown-syntax-propertize-extend-region beg end)))
         (markdown-syntax-propertize-extend-region beg end)))))
 
+(defun eca-chat--fontify-chunk (start)
+  "Fontify a whole chunk from START, whatever markup it hides.
+Since Emacs 29, `jit-lock-function' ends chunks where text turns
+invisible: every few characters in a chat, which hides its markup.
+Font-lock covers the whole paragraph for each chunk, and jit-lock takes
+only the chunk as done if another of the `jit-lock-functions' doesn't
+tell the bounds it covered, like the one of `goto-address-mode' (#357).
+`jit-lock-function' runs next, with nothing left to do unless it has to
+defer the fontification."
+  (unless (or (not jit-lock-mode)
+              memory-full
+              (and jit-lock-defer-timer
+                   (or (not (eq jit-lock-defer-time 0))
+                       (input-pending-p))))
+    (jit-lock-fontify-now start (+ start jit-lock-chunk-size))))
+
 (defun eca-chat--install-fontification-overrides ()
   "Install ECA chat fontification wrappers in current buffer."
   (unless (eq syntax-propertize-function #'eca-chat--syntax-propertize)
@@ -555,6 +584,8 @@ spans a user message header, so the scan stops at the one before BEG."
                #'markdown-font-lock-extend-region-function t)
   (add-hook 'jit-lock-after-change-extend-region-functions
             #'eca-chat--font-lock-extend-region-function t t)
+  ;; Before `jit-lock-function', added once font-lock gets enabled.
+  (add-hook 'fontification-functions #'eca-chat--fontify-chunk -50 t)
   (setq-local font-lock-fontify-region-function #'eca-chat--fontify-region))
 
 (defvar-local eca-chat--tool-call-prepare-counters (make-hash-table :test 'equal)
@@ -1171,6 +1202,9 @@ Set when that line shows for a turn that ended, nil again when the
 next turn starts.  Meanwhile the mode line leaves out the
 `:elapsed-time' and `:tps' modules, which would tell them again.
 See `eca-chat--insert-turn-usage'.")
+(defvar-local eca-chat--turn-sources nil
+  "The sources cited by the answer of the running turn, newest first.
+Each is a (URL . TITLE) cons.  See `eca-chat--insert-turn-sources'.")
 (defvar-local eca-chat--modeline-timer nil
   "Timer that refreshes the mode-line every second during loading.")
 (defvar-local eca-chat--mode-line-layout-cache nil
@@ -2416,6 +2450,7 @@ Recovery path for a corrupted prompt block (see #305)."
     (setq-local eca-chat--modeline-timer nil))
   (setq-local eca-chat--chat-loading nil)
   (setq-local eca-chat--turn-usage-told nil)
+  (setq-local eca-chat--turn-sources nil)
   (eca-chat--clear-unread)
   (setq-local eca-chat--steered-prompt nil)
   (setq-local eca-chat--queued-prompt nil)
@@ -2518,6 +2553,8 @@ after it move back with the text."
       (remhash content-id eca-chat-expandable--id->ov)
       ;; Its bar evaporates with its text.
       (delete-region start end)
+      ;; The blocks around it may stack now.
+      (eca-chat--expandable-restack-before start)
       (eca-chat--shift-saved-positions end (- start end)))))
 
 (defun eca-chat--remove-flag (session content-id)
@@ -2561,6 +2598,8 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
        ;; A new turn: the mode line tells its time and speed again,
        ;; not the speed of the previous turn's last response.
        (setq-local eca-chat--turn-usage-told nil)
+       ;; Left by a turn whose stop the server never confirmed.
+       (setq-local eca-chat--turn-sources nil)
        (setq-local eca-chat--message-output-tps nil)
        (let ((buf (current-buffer))
              (timer nil))
@@ -3516,8 +3555,7 @@ characters as part of the URL."
 
       ;; check is inside a expandable text
       ((eca-chat--expandable-content-at-point)
-       (let ((ov (eca-chat--expandable-content-at-point)))
-         (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id))))
+       (eca-chat--expandable-toggle-at-point (eca-chat--expandable-content-at-point)))
 
       ;; follow markdown link [text](url) or a bare URL, even when the URL
       ;; is wrapped in emphasis like **https://...** (face is then a list,
@@ -3559,7 +3597,7 @@ characters as part of the URL."
    ;; expandable toggle
    ((eca-chat--expandable-content-at-point)
     (eca-chat--allow-write
-     (eca-chat--expandable-content-toggle (overlay-get (eca-chat--expandable-content-at-point) 'eca-chat--expandable-content-id))))
+     (eca-chat--expandable-toggle-at-point (eca-chat--expandable-content-at-point))))
 
    ;; context completion
    ((and (eca-chat--prompt-context-field-ov)
@@ -4683,12 +4721,28 @@ select the resulting window."
     (goto-char (eca-chat--content-insertion-point))
     (setq-local eca-chat--last-user-message-pos (point))))
 
-(defun eca-chat--add-header (content)
-  "Add CONTENT to the chat just after last user input."
-  (when eca-chat--last-user-message-pos
-    (save-excursion
-      (goto-char eca-chat--last-user-message-pos)
-      (eca-chat--insert content))))
+(defun eca-chat--insert-turn-sources ()
+  "Insert the sources the answer of the turn cited, under the answer.
+One line each, in the order of their first citation, left out of the
+copy of the answer."
+  (when-let* ((sources (reverse eca-chat--turn-sources)))
+    (setq-local eca-chat--turn-sources nil)
+    (eca-chat--ensure-empty-line-before (eca-chat--content-insertion-point))
+    (eca-chat--refresh-copy-scopes)
+    (setq-local eca-chat--last-response-copy-start nil)
+    (setq-local eca-chat--last-response-copy-kind 'break)
+    ;; Not as markdown, which would drop the hover help and highlight.
+    (eca-chat--add-text-content
+     (propertize
+      (mapconcat (-lambda ((url . title))
+                   (make-text-button
+                    (concat "🌐 " (if (string-empty-p (or title "")) url title)) nil
+                    'action (lambda (_) (browse-url url))
+                    ;; Emacs 28 needs it for `mouse-1'.
+                    'follow-link t
+                    'help-echo url))
+                 sources "\n")
+      'eca-no-fontify t))))
 
 (defun eca-chat--align-tables (&optional from)
   "Align all markdown tables in the chat content area.
@@ -4770,6 +4824,69 @@ Return nil when BEG..END is not next to any tagged run."
       (unless (and (= lo (point-min)) (>= hi limit))
         (cons lo (max hi end))))))
 
+(defun eca-chat--find-code-spans (pos)
+  "Return the `eca-chat--code-spans' of the paragraph at POS."
+  (save-excursion
+    (let ((end (progn (goto-char pos)
+                      (markdown-end-of-text-block)
+                      (point)))
+          ;; From after POS: at the start of a paragraph, markdown goes
+          ;; to the start of the previous one.
+          (beg (progn (goto-char (min (1+ pos) (point-max)))
+                      (markdown-beginning-of-text-block)
+                      (point)))
+          spans)
+      (while (markdown-match-code end)
+        (push (match-data t) spans))
+      (list (current-buffer) beg end (vconcat (nreverse spans))
+            (match-data t)))))
+
+(defun eca-chat--code-span-index (spans pos)
+  "Return the index of the first of SPANS ending at POS or after.
+Return the number of SPANS when none does."
+  (let ((low 0)
+        (high (length spans)))
+    (while (< low high)
+      (let ((mid (/ (+ low high) 2)))
+        (if (< (nth 1 (aref spans mid)) pos)
+            (setq low (1+ mid))
+          (setq high mid))))
+    low))
+
+(defun eca-chat--inline-code-at-pos-a (orig pos &optional from)
+  "Look for the code span at POS among the ones of its paragraph.
+ORIG is `markdown-inline-code-at-pos', called with POS and FROM.  It
+scans the paragraph from its start for each emphasis candidate, which
+makes fontifying a long one grow with the square of its length (#357).
+A font-lock pass scans it once here, and then looks its spans up.
+Table rows are left to ORIG, as they don't share code spans.  FROM, the
+position to look for code spans from, is only passed on when non-nil,
+as `markdown-mode' before 2.7 takes POS only."
+  (cond
+   ((and (eq (car eca-chat--code-spans) (current-buffer))
+         (not (eca-table--table-line-at-p pos)))
+    (pcase-let ((`(,_ ,beg ,end . ,_) eca-chat--code-spans))
+      (unless (and beg (<= beg pos) (< pos end))
+        (setq eca-chat--code-spans (eca-chat--find-code-spans pos))))
+    (pcase-let* ((`(,_ ,_ ,_ ,spans ,rejected) eca-chat--code-spans)
+                 (count (length spans))
+                 (index (eca-chat--code-span-index spans pos)))
+      ;; Like ORIG, tell nothing when there is no span from FROM on.
+      (when (< (if from (eca-chat--code-span-index spans (1+ from)) 0)
+               count)
+        ;; Past the last span, ORIG goes by the last match it rejected,
+        ;; one in a code block or a comment.  Emphasis then doesn't run
+        ;; into a code block, hiding its markup there.
+        (set-match-data (if (< index count) (aref spans index) rejected))
+        (let ((group (if (eq (char-after (match-beginning 0)) ?`) 0 1)))
+          (and (<= (match-beginning group) pos)
+               (> (match-end 0) pos))))))
+   (from (funcall orig pos from))
+   (t (funcall orig pos))))
+
+(advice-add 'markdown-inline-code-at-pos :around
+            #'eca-chat--inline-code-at-pos-a)
+
 (defun eca-chat--fontify-region (beg end &optional loudly)
   "Custom `font-lock-fontify-region-function' for chat buffers.
 Walks BEG..END in `eca-no-fontify' property runs.  For each
@@ -4793,11 +4910,21 @@ fresh, un-tagged content, so on the next redisplay jit-lock asks
 this function to refontify, the property is gone and the default
 fontifier runs normally.
 
-Returns `(jit-lock-bounds BEG . END)' so jit-lock's bookkeeping
-matches the region we considered."
-  (let ((pos beg)
-        (fontify-end (min (eca-chat--fontification-history-end end)
-                          (1+ (buffer-size)))))
+Returns `(jit-lock-bounds BEG . END)' with the bounds font-lock
+extended the region to, which markdown does to whole paragraphs.
+Told only of the chunk it asked for, jit-lock would fontify a long
+paragraph again for each of its chunks, hanging Emacs (#357)."
+  (let* ((pos beg)
+         (fontify-end (min (eca-chat--fontification-history-end end)
+                           (1+ (buffer-size))))
+         (done-beg beg)
+         (done-end end)
+         (fontify (lambda (from to)
+                    (let ((eca-chat--code-spans (list (current-buffer))))
+                      (pcase (font-lock-default-fontify-region from to loudly)
+                        (`(jit-lock-bounds ,real-beg . ,real-end)
+                         (setq done-beg (min done-beg real-beg)
+                               done-end (max done-end real-end))))))))
     (while (< pos fontify-end)
       (let ((skip (get-text-property pos 'eca-no-fontify))
             (next (or (next-single-property-change
@@ -4813,12 +4940,12 @@ matches the region we considered."
                     (save-restriction
                       (narrow-to-region (car stretch) (cdr stretch))
                       (let ((font-lock-dont-widen t))
-                        (font-lock-default-fontify-region pos next loudly)))
+                        (funcall fontify pos next)))
                   ;; Match data out of the narrowing, see the docstring.
-                  (error (font-lock-default-fontify-region pos next loudly))))
-            (font-lock-default-fontify-region pos next loudly)))
-        (setq pos next))))
-  `(jit-lock-bounds ,beg . ,end))
+                  (error (funcall fontify pos next))))
+            (funcall fontify pos next)))
+        (setq pos next)))
+    `(jit-lock-bounds ,done-beg . ,done-end)))
 
 (defun eca-chat--font-lock-ensure (beg end)
   "Fontify BEG to END without shifting visible chat windows.
@@ -6256,17 +6383,17 @@ SPACING-LINE-PREFIX build the approval prompt for the tool call id."
 
 (defun eca-chat--ensure-empty-line-before (pos)
   "Insert newlines at POS so that an empty line precedes it.
-Does nothing at the beginning of the buffer or when the previous line
-is already empty.  Used to separate a user message from the previous
-answer: blocks leave an empty line after themselves but not before,
-so the prompt otherwise glues to the end of the last response (#265)."
+Does nothing at the start of the chat, after the load-older control,
+or when the previous line is already empty.  Return the position after
+the inserted newlines."
   (save-excursion
     (goto-char pos)
-    (unless (bobp)
+    (unless (or (bobp) (get-text-property (1- pos) 'eca-chat-load-older))
       (cond
        ((not (bolp)) (eca-chat--insert "\n\n"))
        ((not (save-excursion (forward-line -1) (eolp)))
-        (eca-chat--insert "\n"))))))
+        (eca-chat--insert "\n"))))
+    (point)))
 
 (defun eca-chat--action-button (face label help callback)
   "Return the LABEL action, a button in FACE, of a line of the chat.
@@ -6554,11 +6681,10 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 (when eca-chat--steered-prompt
                   (setq-local eca-chat--steered-prompt nil)
                   (eca-chat--update-steer-area))
-                (eca-chat--ensure-empty-line-before user-msg-start)
                 (eca-chat--add-expandable-content
                  block-id
                  (propertize msg-text 'font-lock-face 'eca-chat-user-messages-face)
-                 "")
+                 "" nil nil t)
                 (when-let* ((ov (eca-chat--get-expandable-content block-id)))
                   (overlay-put ov 'eca-chat--user-message-id content-id)
                   (overlay-put ov 'eca-chat--timestamp time)
@@ -6577,15 +6703,31 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 (unless eca-chat--insertion-point-override
                   (eca-chat--ensure-prompt-visible t)))))
            ("system"
-            (eca-chat--add-text-content
-             (propertize text
-                         'font-lock-face 'eca-chat-system-messages-face
-                         'line-height 20)))
+            ;; Older servers pad notices.  A turn may end with one, so
+            ;; what follows it adds the empty line.
+            (let ((text (string-trim text "\\(?:[ \t\r]*\n\\)+" "[ \t\r\n]+")))
+              (unless (string-empty-p text)
+                (if parent-tool-call-id
+                    (eca-chat--append-expandable-paragraph
+                     parent-tool-call-id
+                     (propertize text 'font-lock-face 'eca-chat-system-messages-face))
+                  (eca-chat--ensure-empty-line-before
+                   (eca-chat--content-insertion-point))
+                  (eca-chat--add-text-content
+                   (propertize (concat text "\n")
+                               'font-lock-face 'eca-chat-system-messages-face
+                               'line-height 20))))))
            (_
             (if parent-tool-call-id
                 ;; Subagent: append assistant text to the parent tool call content
                 (eca-chat--update-expandable-content
                  parent-tool-call-id nil text t)
+              ;; Unlike blocks, a notice leaves no empty line after itself.
+              (let ((pos (eca-chat--content-insertion-point)))
+                (when (and (> pos (point-min))
+                           (eq (get-text-property (1- pos) 'font-lock-face)
+                               'eca-chat-system-messages-face))
+                  (eca-chat--add-text-content "\n")))
               (unless (eq eca-chat--last-response-copy-kind 'text)
                 (setq-local eca-chat--last-response-copy-start
                             (eca-chat--content-insertion-point)))
@@ -6598,14 +6740,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 ;; "finished" progress arm below.
                 (eca-chat--schedule-fontify)))))))
       ("url"
-       (unless parent-tool-call-id
-         (eca-chat--add-header
-          (concat "🌐 "
-                  (eca-buttonize-link
-                   eca-chat-mode-map
-                   (plist-get content :title)
-                   (lambda () (browse-url (plist-get content :url))))
-                  "\n\n"))))
+       ;; Listed once the turn finishes, see `eca-chat--insert-turn-sources'.
+       (let ((url (plist-get content :url)))
+         (unless (or parent-tool-call-id
+                     (assoc url eca-chat--turn-sources))
+           (push (cons url (plist-get content :title)) eca-chat--turn-sources))))
       ("image"
        (eca-chat--render-image-content content parent-tool-call-id))
       ("flag"
@@ -6626,7 +6765,7 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                (eca-chat--add-expandable-content
                 flag-content-id
                 (eca-chat--flag-line session flag-content-id flag-text)
-                "" nil at-point))
+                "" nil at-point t))
              (when at-point
                (eca-chat--shift-saved-positions at-point
                                                 (- (buffer-size) size))))
@@ -6695,6 +6834,9 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                    (pcase eca-chat-tool-call-prepare-throttle
                      ('all t)
                      ('smart (or (= current-count 0)
+                                 ;; The complete call waits for earlier ones,
+                                 ;; no update follows soon.
+                                 (equal argsText "")
                                  (= (mod current-count eca-chat-tool-call-prepare-update-interval) 0))))))
              ;; Always count and accumulate the arguments.  Appending
              ;; only conses the chunk: the arguments are joined when the
@@ -6925,6 +7067,7 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                  (eca-chat--refresh-progress chat-buffer))))
             (eca-chat--refresh-progress chat-buffer))
            ("finished"
+            (eca-chat--insert-turn-sources)
             (pcase eca-chat--chat-loading
               ('stopping
                ;; Stopped prompt confirmed — minimal cleanup, no trailing newline
@@ -6952,7 +7095,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                (setq-local eca-chat--progress-text "")
                (eca-chat--spinner-stop)
                (eca-chat--tool-call-elapsed-stop-all)
-               (eca-chat--add-text-content "\n")
+               ;; The next prompt adds the empty line.
+               (unless (save-excursion
+                         (goto-char (eca-chat--content-insertion-point))
+                         (bolp))
+                 (eca-chat--add-text-content "\n"))
                (when (timerp eca-chat--fontify-timer)
                  (cancel-timer eca-chat--fontify-timer)
                  (setq eca-chat--fontify-timer nil))
@@ -7076,50 +7223,49 @@ of the message area so older pages stack above newer ones.  Subagent
 items (those carrying :parentChatId) are routed into their parent tool
 call exactly as the streaming path does.
 
-The live-turn marker `eca-chat--last-user-message-pos' is saved and
-restored so prepending older content does not move the scope used by the
-streaming renderer; fontification and table styling are applied to the
+The live-turn positions `eca-chat--last-user-message-pos' and
+`eca-chat--last-response-copy-start' are saved, restored and shifted by
+the prepended size, so prepending older content keeps the scope used by
+the streaming renderer; fontification and table styling are applied to the
 prepended region explicitly.  Callers are expected to re-apply
 `eca-chat--protect-non-prompt' afterwards."
   (eca-chat--with-current-buffer chat-buffer
     (let* ((roots (eca--session-workspace-folders session))
            (start (eca-chat--older-content-start))
            (m (copy-marker start t))
-           (saved-last-user-pos eca-chat--last-user-message-pos))
+           (saved-last-user-pos eca-chat--last-user-message-pos)
+           (saved-copy-start eca-chat--last-response-copy-start)
+           (saved-copy-kind eca-chat--last-response-copy-kind))
       (unwind-protect
           (let ((eca-chat--insertion-point-override m)
                 (eca-chat-stream-flush-interval nil))
-            (seq-do
-             (lambda (item)
-               (let ((role (plist-get item :role))
-                     (content (plist-get item :content))
-                     (parent-chat-id (plist-get item :parentChatId))
-                     (item-chat-id (plist-get item :chatId)))
-                 (if parent-chat-id
-                     (when-let* ((tool-call-id (gethash item-chat-id eca-chat--subagent-chat-id->tool-call-id)))
-                       (eca-chat--render-content session chat-buffer role content roots tool-call-id item-chat-id))
-                   (eca-chat--render-content session chat-buffer role content roots))))
-             contents))
+            ;; The labels below are empty overlays: keep them on their blocks.
+            (eca-chat--with-overlays-pushed-past start
+              (seq-do
+               (lambda (item)
+                 (let ((role (plist-get item :role))
+                       (content (plist-get item :content))
+                       (parent-chat-id (plist-get item :parentChatId))
+                       (item-chat-id (plist-get item :chatId)))
+                   (if parent-chat-id
+                       (when-let* ((tool-call-id (gethash item-chat-id eca-chat--subagent-chat-id->tool-call-id)))
+                         (eca-chat--render-content session chat-buffer role content roots tool-call-id item-chat-id))
+                     (eca-chat--render-content session chat-buffer role content roots))))
+               contents)))
         (setq-local eca-chat--last-user-message-pos saved-last-user-pos)
-        ;; Separate the prepended block from the content below with a single
-        ;; newline: historical content has no trailing turn-end newline, so the
-        ;; last older line would otherwise glue to the first existing line.  A
-        ;; user message below keeps the empty line it is rendered with instead.
+        (setq-local eca-chat--last-response-copy-start saved-copy-start)
+        (setq-local eca-chat--last-response-copy-kind saved-copy-kind)
         (let ((pos (marker-position m)))
-          (when (and (> pos (point-min))
-                     (< pos (point-max)))
-            (cond
-             ((or (get-text-property pos 'eca-chat-user-message-header)
-                  (eq (get-text-property pos 'font-lock-face)
-                      'eca-chat-user-messages-face))
-              (eca-chat--ensure-empty-line-before pos))
-             ((and (not (eq (char-before pos) ?\n))
-                   (not (eq (char-after pos) ?\n)))
-              (save-excursion (goto-char pos) (insert "\n"))))))
+          (eca-chat--with-overlays-pushed-past pos
+            (eca-chat--ensure-empty-line-before pos)))
+        ;; The last block of the page may stack with the one below.
+        (eca-chat--expandable-restack-before (marker-position m))
         (let ((end (marker-position m)))
           (font-lock-ensure start end)
           (eca-chat--align-tables start)
           (eca-chat--beautify-tables start))
+        ;; Last, as aligning the tables moves the content below too.
+        (eca-chat--shift-saved-positions start (- (marker-position m) start))
         (set-marker m nil)))))
 
 (defun eca-chat--apply-history-meta (meta)
@@ -7134,21 +7280,25 @@ prepended region explicitly.  Callers are expected to re-apply
   "Insert or remove the clickable \"Load older messages\" control.
 Shown at the top of the buffer only when an older page is available
 \(`eca-chat--history-before-cursor' is non-nil)."
-  (let ((inhibit-read-only t))
+  (let ((inhibit-read-only t)
+        (size (buffer-size)))
     (save-excursion
       (when-let* ((region (eca-chat--load-older-control-region)))
         (delete-region (car region) (cdr region)))
       (when eca-chat--history-before-cursor
         (goto-char (point-min))
-        (let ((beg (point)))
-          (eca-chat--insert
-           (eca-buttonize
-            eca-chat-mode-map
-            (propertize "Load older messages"
-                        'font-lock-face 'eca-chat-load-more-face)
-            #'eca-chat-load-older-history)
-           "\n")
-          (put-text-property beg (point) 'eca-chat-load-older t))))))
+        ;; The first block of the chat must start after the control.
+        (eca-chat--with-overlays-pushed-past (point)
+          (let ((beg (point)))
+            (eca-chat--insert
+             (eca-buttonize
+              eca-chat-mode-map
+              (propertize "Load older messages"
+                          'font-lock-face 'eca-chat-load-more-face)
+              #'eca-chat-load-older-history)
+             "\n")
+            (put-text-property beg (point) 'eca-chat-load-older t)))))
+    (eca-chat--shift-saved-positions (point-min) (- (buffer-size) size))))
 
 (defun eca-chat-load-older-history ()
   "Load and prepend the previous (older) page of this chat's history."
