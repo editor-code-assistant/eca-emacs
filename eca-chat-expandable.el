@@ -363,10 +363,30 @@ darkens for light themes.  So are the tints of
   (dolist (entry eca-chat--expandable-tint-faces)
     (eca-chat--expandable-set-tint (cdr entry))))
 
+(defun eca-chat--expandable-line-start ()
+  "Return the start of the line at point, as shown.
+The end of a stacked label line is on the next line, after its hidden
+newline, see `eca-chat--expandable-restack-after'."
+  (let ((bol (line-beginning-position)))
+    (if (and (> bol (point-min))
+             (get-char-property (1- bol) 'eca-chat--expandable-stacked))
+        (save-excursion (goto-char (1- bol)) (line-beginning-position))
+      bol)))
+
 (defun eca-chat--expandable-content-at-point ()
   "Return expandable content overlay at point, or nil if none."
   (-first (-lambda (ov) (overlay-get ov 'eca-chat--expandable-content-id))
-          (overlays-in (line-beginning-position) (point))))
+          (overlays-in (eca-chat--expandable-line-start) (point))))
+
+(defun eca-chat--expandable-toggle-at-point (ov)
+  "Toggle the block of OV, the label overlay of the line at point.
+Point past the hidden newline of a stacked label goes back to the end
+of the label, so that the next key closes the block."
+  (let* ((ov-content (overlay-get ov 'eca-chat--expandable-content-ov-content))
+         (past-label? (and ov-content (>= (point) (overlay-start ov-content)))))
+    (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id))
+    (when past-label?
+      (goto-char (1- (overlay-start ov-content))))))
 
 (defun eca-chat--expandable-content-at-point-dwim ()
   "Return the most specific expandable block overlay for point.
@@ -378,7 +398,7 @@ innermost block whose content region contains point."
                             (-filter (-lambda (ov)
                                        (overlay-get ov 'eca-chat--expandable-content-id))
                                      (append (overlays-at pos)
-                                             (overlays-in (line-beginning-position) pos))))))
+                                             (overlays-in (eca-chat--expandable-line-start) pos))))))
     (or
      ;; If point is on a block label line, toggle that block.
      (car (sort label-candidates
@@ -935,6 +955,79 @@ anew: call this after inserting their label."
         (delete-overlay ov)
         (overlay-put ov-label 'eca-chat--expandable-label-background nil))))))
 
+;;;; Stacking
+
+;; Each block ends with an empty line, its fence, which keeps what
+;; follows out of its content overlay.  Between closed tool calls,
+;; thoughts and hooks it is hidden, not deleted.  What gets hidden is
+;; the newline ending the label: the next line must still start with
+;; the next label, whose `line-prefix' draws its bar.
+
+(defun eca-chat--expandable-stacks-p (ov-label)
+  "Return non-nil when the block OV-LABEL stacks with the blocks next to it.
+That is any block but a user message or a flag."
+  (not (overlay-get ov-label 'eca-chat--expandable-unstacked)))
+
+(defun eca-chat--expandable-one-line-p (ov-label)
+  "Return non-nil when the block OV-LABEL shows a single line.
+That is when it is closed and its label, unlike one with approval
+buttons, is a single line."
+  (and (not (overlay-get ov-label 'eca-chat--expandable-content-toggle))
+       (save-excursion
+         (goto-char (overlay-start ov-label))
+         (not (search-forward
+               "\n"
+               (1- (overlay-start (overlay-get ov-label 'eca-chat--expandable-content-ov-content)))
+               t)))))
+
+(defun eca-chat--expandable-restack-after (ov-label &optional lower)
+  "Hide the fence of the block OV-LABEL when it stacks with the next one.
+That is when it shows a single line and the next block, LOWER when
+known, starts right after the fence.  Show it otherwise."
+  (when-let* ((ov-content (overlay-get ov-label 'eca-chat--expandable-content-ov-content))
+              (start (overlay-start ov-content)))
+    (let* ((fence (overlay-end ov-content))
+           (newline (1- start))
+           ;; A flag being inserted starts at the same position as the
+           ;; block after it: only LOWER tells which one is next.
+           (lower (and (eq (char-after fence) ?\n)
+                       (or lower
+                           (-first (lambda (ov)
+                                     (and (= (overlay-start ov) (1+ fence))
+                                          (overlay-get ov 'eca-chat--expandable-content-id)))
+                                   (overlays-in (1+ fence) (1+ fence))))))
+           (hidden (-first (lambda (ov) (overlay-get ov 'eca-chat--expandable-stacked))
+                           (overlays-in newline start)))
+           (stack? (and lower
+                        (eca-chat--expandable-one-line-p ov-label)
+                        (eca-chat--expandable-stacks-p ov-label)
+                        (eca-chat--expandable-stacks-p lower))))
+      (cond
+       ((and stack? (not hidden))
+        ;; Text inserted at either end stays out of it.
+        (let ((ov (make-overlay newline start nil t nil)))
+          (overlay-put ov 'eca-chat--expandable-stacked t)
+          (overlay-put ov 'invisible t)
+          (overlay-put ov 'evaporate t)))
+       ((and hidden (not stack?))
+        (delete-overlay hidden))))))
+
+(defun eca-chat--expandable-restack-before (pos &optional lower)
+  "Hide or show the fence before POS, if a block ends with it.
+LOWER is the block starting at POS, when known."
+  (when (> pos (1+ (point-min)))
+    (let ((fence (1- pos)))
+      (when-let* ((upper (-some (lambda (ov)
+                                  (and (= (overlay-end ov) fence)
+                                       (overlay-get ov 'eca-chat--expandable-content-label)))
+                                (overlays-in (1- fence) pos))))
+        (eca-chat--expandable-restack-after upper lower)))))
+
+(defun eca-chat--expandable-restack (ov-label)
+  "Hide or show the fences before and after the block OV-LABEL."
+  (eca-chat--expandable-restack-before (overlay-start ov-label) ov-label)
+  (eca-chat--expandable-restack-after ov-label))
+
 (defun eca-chat--insert-expandable-block (id label content open-icon close-icon content-indent &optional nested-props)
   "Insert an expandable block with ID, LABEL, CONTENT, icons and indent.
 CONTENT is a string or an `eca-chat--expandable-text', which the block
@@ -988,6 +1081,7 @@ NESTED-PROPS is a plist with :parent-id and :label-indent for nested blocks."
                                   "\n")))
            (ov-content (make-overlay start-point start-point (current-buffer) nil t))
            (nested? (plist-get nested-props :parent-id)))
+      (overlay-put ov-content 'eca-chat--expandable-content-label ov-label)
       (overlay-put ov-content 'eca-chat--expandable-content-content text)
       (overlay-put ov-content 'eca-chat--expandable-content-indent content-indent)
       (overlay-put ov-content 'eca-chat--expandable-block-nested nested?)
@@ -1022,7 +1116,8 @@ NESTED-PROPS is a plist with :parent-id and :label-indent for nested blocks."
                                                :label-indent label-indent))
       ;; Paint label's line-prefix with parent's background when parent is open
       (when-let* ((child-ov (eca-chat--get-expandable-content id)))
-        (eca-chat--expandable-paint-label child-ov)))))
+        (eca-chat--expandable-paint-label child-ov)
+        (eca-chat--expandable-restack child-ov)))))
 
 (defun eca-chat--destroy-nested-blocks (parent-id)
   "Remove all nested block overlays that belong to PARENT-ID.
@@ -1070,13 +1165,14 @@ blocks are removed too."
     (eca-chat--update-expandable-content
      id nil (concat (when after-text? "\n\n") string "\n\n") t)))
 
-(defun eca-chat--add-expandable-content (id label content &optional parent-id at-point)
+(defun eca-chat--add-expandable-content (id label content &optional parent-id at-point unstacked?)
   "Add LABEL to the chat current position for ID as a interactive text.
 When expanded, shows CONTENT.
 Applies ICON-FACE to open/close icons.
 If PARENT-ID is provided, adds as a nested block under that parent.
 If AT-POINT is provided, inserts at that buffer position instead of
-the default content insertion point."
+the default content insertion point.
+A block with UNSTACKED?, like a user message, never stacks."
   (if parent-id
       (when-let* ((parent-ov (eca-chat--get-expandable-content parent-id)))
         (let* ((segments (overlay-get parent-ov 'eca-chat--expandable-content-segments))
@@ -1118,7 +1214,10 @@ the default content insertion point."
           (goto-char (eca-chat--ensure-empty-line-before start-point)))
         (eca-chat--insert-expandable-block id label content
                                            (car icons) (cdr icons)
-                                           (eca-chat--expandable-line-prefix bar-face))))))
+                                           (eca-chat--expandable-line-prefix bar-face))
+        (when-let* ((ov-label (eca-chat--get-expandable-content id)))
+          (overlay-put ov-label 'eca-chat--expandable-unstacked unstacked?)
+          (eca-chat--expandable-restack ov-label))))))
 
 (defun eca-chat--remove-expandable-content (id)
   "Remove the expandable block with ID from the buffer.
@@ -1200,7 +1299,9 @@ in parent."
                                                                          'line-prefix label-prefix)
                                    'help-echo "mouse-1 / RET / tab: expand/collapse"))
                 ;; Repaint the backgrounds of the label after replacing it
-                (eca-chat--expandable-paint-label ov-label))))
+                (eca-chat--expandable-paint-label ov-label)
+                ;; Approval buttons come and go with the label.
+                (eca-chat--expandable-restack ov-label))))
           (when open?
             (let ((delta (eca-chat--expandable-content-indented
                           ov-content content
@@ -1329,7 +1430,8 @@ If FORCE? decide to CLOSE? or not."
                  ov-label (overlay-start ov-content) (overlay-end ov-content))
                 (overlay-put ov-label 'eca-chat--expandable-content-toggle t)))
             ;; Repaint the backgrounds of the label after the icon swap
-            (eca-chat--expandable-paint-label ov-label)))
+            (eca-chat--expandable-paint-label ov-label)
+            (eca-chat--expandable-restack ov-label)))
         ;; Toggling open inserts block content into the read-only history
         ;; region, so re-protect the block, which may belong to an
         ;; earlier turn outside the streamed scope.  Only the block

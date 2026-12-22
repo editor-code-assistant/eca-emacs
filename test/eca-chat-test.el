@@ -4859,6 +4859,264 @@ When FINISH? is non-nil, then its `finished' progress, as live."
             (expect (eca-chat-test--history-text buf) :to-equal "Answer\n\nMore\n\n"))
         (kill-buffer buf)))))
 
+(defun eca-chat-test--visible-text (start end)
+  "Return the text from START to END as shown, without hidden text."
+  (let ((pos start)
+        (shown nil))
+    (while (< pos end)
+      (let ((next (next-single-char-property-change pos 'invisible nil end)))
+        (unless (invisible-p pos)
+          (push (buffer-substring-no-properties pos next) shown))
+        (setq pos next)))
+    (apply #'concat (nreverse shown))))
+
+(defun eca-chat-test--visible-history-text (buf)
+  "Return BUF text before the prompt area as shown, without hidden text."
+  (with-current-buffer buf
+    (eca-chat-test--visible-text (point-min) (eca-chat--prompt-area-start-point))))
+
+(defun eca-chat-test--screen-lines (buf)
+  "Return the lines of BUF before the prompt area, as a window shows them.
+The display engine tells where each line ends, through
+`vertical-motion', so that CI checks the layout with each Emacs."
+  (with-current-buffer buf
+    (save-excursion
+      (goto-char (point-min))
+      (let ((end (eca-chat--prompt-area-start-point))
+            (lines nil))
+        (while (< (point) end)
+          (let ((start (point)))
+            (vertical-motion 1)
+            (push (string-remove-suffix
+                   "\n" (eca-chat-test--visible-text start (min (point) end)))
+                  lines)))
+        (nreverse lines)))))
+
+(defun eca-chat-test--shown-lines (buf)
+  "Return the lines of the visible history text of BUF."
+  (split-string (string-remove-suffix "\n" (eca-chat-test--visible-history-text buf))
+                "\n"))
+
+(defun eca-chat-test--hidden-gaps (buf)
+  "Return how many empty lines between blocks BUF hides."
+  (with-current-buffer buf
+    (length (-filter (lambda (ov) (overlay-get ov 'eca-chat--expandable-stacked))
+                     (overlays-in (point-min) (point-max))))))
+
+(defun eca-chat-test--render-tool-calls (session buf ids &optional parent-id)
+  "Render in BUF of SESSION a tool call for each of IDS, under PARENT-ID."
+  (dolist (id ids)
+    (eca-chat-test--render-assistant
+     session buf (eca-chat-test--tool-call-content "toolCallRun" id) parent-id)))
+
+(describe "eca-chat tight stacking"
+  (it "stacks closed tool calls and thoughts, their empty lines only hidden"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session))
+          (eca-chat-stream-flush-interval nil))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-assistant-text session buf "Let me check both files.")
+            (eca-chat-test--render-tool-calls session buf '("t1" "t2"))
+            (eca-chat-test--stream-reasoning session buf "r1" '("hmm"))
+            (eca-chat-test--render-assistant
+             session buf (list :type "reasonFinished" :id "r1" :totalTimeMs 3000))
+            (eca-chat-test--render-assistant-text session buf "The bug is in foo.clj.")
+            (expect (eca-chat-test--visible-history-text buf)
+                    :to-match (concat "\\`Let me check both files\\.\n\n"
+                                      "Calling tool: [^\n]*\n"
+                                      "Calling tool: [^\n]*\n"
+                                      "Thought 3s\n\n"
+                                      "The bug is in foo\\.clj\\.\n\\'"))
+            ;; A window shows them so.
+            (expect (eca-chat-test--screen-lines buf)
+                    :to-equal (eca-chat-test--shown-lines buf))
+            ;; A visible newline ends the line before each label, so
+            ;; that its line starts with the label, whose `line-prefix'
+            ;; draws the bar and chevron.
+            (expect (invisible-p (1- (eca-chat-test--block-start buf "t2"))) :to-be nil)
+            ;; Copied, they keep them.
+            (expect (eca-chat-test--history-text buf)
+                    :to-match (concat "\\`Let me check both files\\.\n\n"
+                                      "Calling tool: [^\n]*\n\n"
+                                      "Calling tool: [^\n]*\n\n"
+                                      "Thought 3s\n\n")))
+        (kill-buffer buf))))
+
+  (it "opens a block in a stack with nothing above it, as often as toggled"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session)))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-tool-calls session buf '("t1" "t2" "t3"))
+            (dotimes (_ 3)
+              (eca-chat--expandable-content-toggle "t2" t nil)
+              ;; Its own empty line ends it.
+              (expect (eca-chat-test--hidden-gaps buf) :to-equal 1)
+              (expect (eca-chat-test--visible-history-text buf)
+                      :to-match (concat "\\`Calling tool: [^\n]*\n"
+                                        "Calling tool: [^\n]*\n"))
+              (expect (eca-chat-test--visible-history-text buf)
+                      :to-match "[^\n]\n\nCalling tool: [^\n]*\n\n\n\\'")
+              (expect (eca-chat-test--block-shown "t2") :to-match "Tool: testTool")
+              (expect (eca-chat-test--screen-lines buf)
+                      :to-equal (eca-chat-test--shown-lines buf))
+              (eca-chat--expandable-content-toggle "t2" t t)
+              (expect (eca-chat-test--hidden-gaps buf) :to-equal 2)
+              (expect (eca-chat-test--visible-history-text buf)
+                      :to-match (concat "\\`Calling tool: [^\n]*\n"
+                                        "Calling tool: [^\n]*\n"
+                                        "Calling tool: [^\n]*\n\n"))
+              (expect (eca-chat-test--screen-lines buf)
+                      :to-equal (eca-chat-test--shown-lines buf)))
+            (expect (eca-chat-test--expandable-ids buf) :to-equal '("t1" "t2" "t3"))
+            ;; Its neighbors still open and close.
+            (eca-chat--expandable-content-toggle "t3" t nil)
+            (expect (eca-chat-test--block-shown "t3") :to-match "Tool: testTool")
+            (expect (eca-chat-test--hidden-gaps buf) :to-equal 2))
+        (kill-buffer buf))))
+
+  (it "toggles a stacked block from the end of its line"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session)))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-tool-calls session buf '("t1" "t2"))
+            (goto-char (eca-chat-test--block-start buf "t1"))
+            (move-end-of-line 1)
+            ;; Past the hidden newline, still on the line of t1 as shown.
+            (expect (invisible-p (1- (point))) :to-be-truthy)
+            (dolist (at-point '(eca-chat--expandable-content-at-point
+                                eca-chat--expandable-content-at-point-dwim))
+              (expect (overlay-get (funcall at-point) 'eca-chat--expandable-content-id)
+                      :to-equal "t1"))
+            ;; TAB or RET there opens it, then closes it, the prompt
+            ;; staying unsent.
+            (spy-on 'eca-session :and-return-value session)
+            (spy-on 'eca-chat--send-prompt)
+            (eca-chat--set-prompt "Not yet")
+            (dolist (key '(eca-chat--key-pressed-tab eca-chat--key-pressed-return))
+              (goto-char (eca-chat-test--block-start buf "t1"))
+              (move-end-of-line 1)
+              (dolist (open? '(t nil))
+                (call-interactively key)
+                (expect (overlay-get (eca-chat--get-expandable-content "t1")
+                                     'eca-chat--expandable-content-toggle)
+                        :to-be open?)))
+            (expect 'eca-chat--send-prompt :not :to-have-been-called))
+        (kill-buffer buf))))
+
+  (it "keeps a block stacked when its label changes"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session)))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-tool-calls session buf '("t1" "t2"))
+            (let ((label (eca-chat-test--label-line "t1")))
+              (eca-chat-test--render-assistant
+               session buf (eca-chat-test--tool-call-content "toolCalled" "t1"))
+              (expect (eca-chat-test--label-line "t1") :not :to-equal label))
+            (expect (eca-chat-test--hidden-gaps buf) :to-equal 1)
+            (expect (invisible-p (1- (overlay-start (eca-chat-test--block-ov-content "t1"))))
+                    :to-be-truthy))
+        (kill-buffer buf))))
+
+  (it "keeps the empty line after a tool call waiting for approval, then stacks it"
+    (dolist (expand '(t nil))
+      (let ((buf (eca-chat-test--make-render-buffer))
+            (session (make-eca--session))
+            ;; Not expanded, its approval buttons are under its label.
+            (eca-chat-expand-pending-approval-tools expand))
+        (unwind-protect
+            (eca-chat--with-current-buffer buf
+              (eca-chat-test--render-tool-calls session buf '("t1"))
+              (eca-chat-test--render-assistant
+               session buf (eca-chat-test--tool-call-content "toolCallRun" "t2" t))
+              (eca-chat-test--render-tool-calls session buf '("t3"))
+              (expect (eca-chat-test--hidden-gaps buf) :to-equal 1)
+              (eca-chat-test--render-assistant
+               session buf (eca-chat-test--tool-call-content "toolCallRunning" "t2"))
+              (eca-chat-test--render-assistant
+               session buf (eca-chat-test--tool-call-content "toolCalled" "t2"))
+              (expect (eca-chat-test--hidden-gaps buf) :to-equal 2))
+          (kill-buffer buf)))))
+
+  (it "keeps user messages, flags and text apart from the blocks around them"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session))
+          (eca-chat-stream-flush-interval nil))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-tool-calls session buf '("t1"))
+            (eca-chat-test--render-user-message buf "next question" "u1")
+            (eca-chat-test--render-tool-calls session buf '("t2"))
+            (eca-chat-test--render-flag buf "checkpoint" "f1")
+            (eca-chat-test--render-tool-calls session buf '("t3"))
+            (eca-chat-test--render-assistant-text session buf "Done.")
+            (eca-chat-test--render-tool-calls session buf '("t4"))
+            (expect (eca-chat-test--hidden-gaps buf) :to-equal 0))
+        (kill-buffer buf))))
+
+  (it "shows the empty lines around a flag placed in a stack, until it goes"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session)))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-tool-calls session buf '("t1" "t2"))
+            (eca-chat-test--render-flag buf "checkpoint" "f1" "t1")
+            (expect (eca-chat-test--expandable-ids buf) :to-equal '("t1" "f1" "t2"))
+            (expect (eca-chat-test--hidden-gaps buf) :to-equal 0)
+            (eca-chat--delete-flag "f1")
+            (expect (eca-chat-test--visible-history-text buf)
+                    :to-match "\\`Calling tool: [^\n]*\nCalling tool: [^\n]*\n\n"))
+        (kill-buffer buf))))
+
+  (it "stacks the blocks of an open subagent among themselves"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session)))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--subagent-block "sub-1")
+            (eca-chat-test--render-tool-calls session buf '("t1"))
+            (eca-chat-test--stream-reasoning session buf "r1" '("Nested") "sub-1")
+            (eca-chat-test--render-tool-calls session buf '("c1") "sub-1")
+            ;; The closed subagent stacks with the tool call after it.
+            (expect (eca-chat-test--hidden-gaps buf) :to-equal 1)
+            (dotimes (_ 2)
+              (eca-chat--expandable-content-toggle "sub-1" t nil)
+              ;; The open subagent ends with its empty line, its
+              ;; thought and tool call stack.
+              (expect (eca-chat-test--hidden-gaps buf) :to-equal 1)
+              (expect (eca-chat-test--visible-history-text buf)
+                      :to-match "Thinking\\.\\.\\.\nCalling tool: [^\n]*\n\n")
+              (expect (eca-chat-test--visible-history-text buf)
+                      :to-match "\n\nCalling tool: [^\n]*\n\n\n\\'")
+              (expect (eca-chat-test--screen-lines buf)
+                      :to-equal (eca-chat-test--shown-lines buf))
+              (eca-chat--expandable-content-toggle "sub-1" t t)
+              (expect (eca-chat-test--hidden-gaps buf) :to-equal 1)))
+        (kill-buffer buf))))
+
+  (it "stacks the last block of an older page with the first one below"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session))
+          (eca-chat-stream-flush-interval nil))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (spy-on 'eca--session-workspace-folders :and-return-value nil)
+            (spy-on 'font-lock-ensure)
+            (spy-on 'eca-chat--align-tables)
+            (spy-on 'eca-chat--beautify-tables)
+            (eca-chat-test--render-tool-calls session buf '("t2"))
+            (eca-chat--render-history-contents
+             session buf
+             (list (list :role "assistant"
+                         :content (eca-chat-test--tool-call-content "toolCallRun" "t1"))))
+            (expect (eca-chat-test--expandable-ids buf) :to-equal '("t1" "t2"))
+            (expect (eca-chat-test--visible-history-text buf)
+                    :to-match "\\`Calling tool: [^\n]*\nCalling tool: [^\n]*\n\n"))
+        (kill-buffer buf)))))
+
 (defun eca-chat-test--expandable-ids (buf)
   "Return the ids of the expandable blocks in BUF, in buffer order."
   (with-current-buffer buf
