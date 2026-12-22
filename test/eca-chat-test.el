@@ -4582,6 +4582,38 @@ When FINISH? is non-nil, then its `finished' progress, as live."
               (expect (current-kill 0 t) :to-equal "Done.")))
         (kill-buffer buf))))
 
+  (it "keeps a table ending the answer in its copy, aligned when the turn finished"
+    (dolist (usage? '(t nil))
+      (let ((buf (eca-chat-test--make-live-render-buffer ""))
+            (session (make-eca--session))
+            (eca-chat-stream-flush-interval nil)
+            kill-ring
+            kill-ring-yank-pointer)
+        (unwind-protect
+            (eca-chat--with-current-buffer buf
+              (eca-chat-test--render-user-message buf "Wind?" "u1")
+              (eca-chat-test--render-assistant-text
+               session buf "Wind:\n\n| Day | Speed |\n|---|---|\n| Mon | 5 |")
+              ;; Older servers tell no usage.
+              (when usage?
+                (eca-chat--render-content session buf "system" eca-chat-test--turn-usage nil))
+              ;; The alignment of the table inserts it again.
+              (setq-local eca-chat--chat-loading t)
+              (dolist (fn '(eca-chat--refresh-progress eca-chat--set-chat-loading
+                            eca-chat--send-steered-prompt eca-chat--send-queued-prompt))
+                (spy-on fn))
+              (eca-chat--render-content
+               session buf "system" (list :type "progress" :state "finished") nil)
+              (goto-char (point-min))
+              (search-forward "Wind:")
+              (let ((answer (buffer-substring-no-properties
+                             (match-beginning 0)
+                             (progn (search-forward "Mon") (line-end-position)))))
+                (expect answer :not :to-match "|---|")
+                (eca-chat-copy-at-point)
+                (expect (current-kill 0 t) :to-equal answer)))
+          (kill-buffer buf)))))
+
   (it "is not drawn for the turns of subagents"
     (let ((buf (eca-chat-test--make-live-render-buffer "")))
       (unwind-protect
