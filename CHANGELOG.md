@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bugfix: `/config` hung Emacs at 100% CPU for minutes, and answers with long lists froze it for seconds at a time while they streamed. #357 Markdown fontifies a paragraph as a whole, and a list or the config, without blank lines, is a single one. The chat told Emacs that only the few characters it had asked for were done, so the whole paragraph was fontified again for each piece of hidden markup in the window. It's now fontified once, or once per 1500 characters with modes like `goto-address-mode` or emojify on, in a time that grows with its length instead of with the square of it.
 - Scrolling through chats with images is faster. Emacs shrank each image again every time it drew it, smoothing it, which with Cairo, e.g. on PGTK, took most of each redisplay that showed large screenshots. PNG and JPEG images, the ones the assistant sends and the thumbnails of image mentions, now come wrapped in an SVG, which Emacs renders at the size they show at once, when it loads it: redrawing compact screenshots took about 10 times less time, thumbnails 20 times less. Other images, images over 4 MB, JPEG images with Exif metadata and Emacs builds without SVG support show as before.
 - One blank line now separates chat blocks, so text, notices, images and the compaction label no longer glue to their neighbors.
 - Closed tool calls, thoughts and hooks next to each other stack without blank lines; open ones keep theirs, and empty ones keep their bar.

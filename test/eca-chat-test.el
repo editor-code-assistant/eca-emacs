@@ -6626,6 +6626,128 @@ a :tagged-face."
                 :to-be-truthy)
         (expect (font-lock-ensure (point-min) (point-max)) :not :to-throw)))))
 
+(defun eca-chat-test--with-jit-locked (text fn)
+  "Return what FN returns, called with the bounds of TEXT in a chat.
+The chat uses jit-lock, which batch sessions don't enable."
+  (with-temp-buffer
+    (let ((eca--chat-init-session (make-eca--session))
+          (eca--chat-init-skip-welcome t))
+      (eca-chat-mode)
+      (let ((start (eca-chat--content-insertion-point)))
+        (save-excursion
+          (goto-char start)
+          (eca-chat--insert text "\n"))
+        (jit-lock-register #'font-lock-fontify-region)
+        (funcall fn start (+ start (length text)))))))
+
+(defun eca-chat-test--display (start end)
+  "Fontify START..END the way redisplay asks for it.
+Return how many times font-lock ran, giving up after 20: hundreds of
+them take minutes."
+  (let ((passes 0)
+        (pos start))
+    (cl-letf* ((orig (symbol-function 'font-lock-default-fontify-region))
+               ((symbol-function 'font-lock-default-fontify-region)
+                (lambda (&rest args)
+                  (setq passes (1+ passes))
+                  (apply orig args))))
+      (while (and (< passes 20)
+                  (setq pos (text-property-any pos end 'fontified nil)))
+        (run-hook-with-args 'fontification-functions pos)
+        (unless (get-text-property pos 'fontified)
+          (error "Position %d didn't get fontified" pos))))
+    passes))
+
+(defun eca-chat-test--markup-line (items)
+  "Return a line of ITEMS words in bold, each before a code span."
+  (mapconcat (lambda (i) (format "**bold%d** `code%d`" i i))
+             (number-sequence 1 items) " "))
+
+(defun eca-chat-test--rendering (text)
+  "Return the face, display and invisibility of each character of TEXT."
+  (eca-chat-test--with-jit-locked
+   text
+   (lambda (start end)
+     (font-lock-fontify-region start end)
+     (mapcar (lambda (pos)
+               (list (char-after pos)
+                     (get-text-property pos 'face)
+                     (get-text-property pos 'display)
+                     (get-text-property pos 'invisible)))
+             (number-sequence start (1- end))))))
+
+(describe "fontifying long paragraphs (#357)"
+
+  (it "runs font-lock once, however much markup the paragraph hides"
+    ;; jit-lock was told that only the chunk it asked for was done, so
+    ;; font-lock ran on the whole paragraph again at each hidden markup.
+    (eca-chat-test--with-jit-locked
+     (eca-chat-test--markup-line 100)
+     (lambda (start end)
+       (expect (- end start) :to-be-greater-than jit-lock-chunk-size)
+       (expect (eca-chat-test--display start end) :to-be 1)
+       (expect (text-property-any start end 'invisible 'markdown-markup)
+               :to-be-truthy))))
+
+  (it "asks for whole chunks when others don't tell what they fontified"
+    ;; Like the functions of `goto-address-mode' and emojify.
+    (eca-chat-test--with-jit-locked
+     (eca-chat-test--markup-line 100)
+     (lambda (start end)
+       (jit-lock-register #'ignore)
+       (expect (eca-chat-test--display start end)
+               :not :to-be-greater-than
+               (ceiling (- end start) jit-lock-chunk-size)))))
+
+  (it "leaves deferred fontification to jit-lock"
+    (eca-chat-test--with-jit-locked
+     "Some **bold** text"
+     (lambda (start end)
+       (let ((jit-lock-defer-timer t)
+             (jit-lock-defer-time 1)
+             (jit-lock-defer-buffers nil))
+         (expect (eca-chat-test--display start end) :to-be 0)
+         (expect (get-text-property start 'fontified) :to-be 'defer)))))
+
+  (it "looks for the code spans of the paragraph once"
+    ;; Each bold word looked for them from the start of the paragraph:
+    ;; twice the words took four times the searches.
+    (let ((searches
+           (lambda (items)
+             (eca-chat-test--with-jit-locked
+              (eca-chat-test--markup-line items)
+              (lambda (start end)
+                (let ((count 0))
+                  (cl-letf* ((orig (symbol-function 'markdown-match-code))
+                             ((symbol-function 'markdown-match-code)
+                              (lambda (last)
+                                (setq count (1+ count))
+                                (funcall orig last))))
+                    (font-lock-fontify-region start end))
+                  count))))))
+      (expect (funcall searches 100)
+              :to-be-less-than (* 3 (funcall searches 50)))))
+
+  (it "tells code spans apart like markdown-mode does"
+    (dolist (text '("Spans `a *b*`, ``c ` *d*``, `over\nlines *e*`, **f `g`**"
+                    ;; Emphasis ending on the last character of a span.
+                    "Some **bold `code**` and *it* `more`"
+                    ;; Emphasis doesn't run into a code block.
+                    "Uses `b` here*\n```clojure\n(def *x* 1)\n```\nand *it*"
+                    ;; A stray backtick in a code block.
+                    "`a **b**` then\n```\nx ` y\n```\nthen **c ` d** e"
+                    ;; A backtick in a comment, only known as one once
+                    ;; the pass sets the syntax properties.
+                    "Before <!-- a ` b --> then **bold** and `code` *it*"
+                    ;; A code block fontified in another buffer meanwhile.
+                    "**Bold** `code *no*`:\n```markdown\n`a *b*` **c** *d* `e`\n```\n*it* `f`"))
+      (expect (eca-chat-test--rendering text)
+              :to-equal
+              (cl-letf (((symbol-function 'eca-chat--inline-code-at-pos-a)
+                         (lambda (orig pos &optional from)
+                           (apply orig pos (and from (list from))))))
+                (eca-chat-test--rendering text))))))
+
 (defun eca-chat-test--approval-block-open-p (max-length lines)
   "Return whether an approval with LINES args opens under MAX-LENGTH."
   (let ((buf (eca-chat-test--make-render-buffer))

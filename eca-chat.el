@@ -484,6 +484,14 @@ Set this to nil if typing in large ECA chat buffers is slow."
 (defvar-local eca-chat--syntax-propertize-function nil
   "Original syntax propertizer wrapped by ECA chat.")
 
+(defvar eca-chat--code-spans nil
+  "Code spans of the paragraph last looked at in a font-lock pass.
+A list (BUFFER BEG END SPANS REJECTED): the chat being fontified, the
+bounds of the paragraph, a vector of the match data of its code spans,
+in order, and the match data left once no more are found.  It only has
+BUFFER until the first look, and is nil outside of a pass, see
+`eca-chat--fontify-region' and `eca-chat--inline-code-at-pos-a'.")
+
 (defun eca-chat--fontification-history-end (end)
   "Return END clipped at the prompt when prompt fontification is nil."
   (if eca-chat-fontify-prompt
@@ -497,7 +505,12 @@ Set this to nil if typing in large ECA chat buffers is slow."
   (let ((fontify-end (eca-chat--fontification-history-end end)))
     (when (and eca-chat--syntax-propertize-function
                (< beg fontify-end))
-      (funcall eca-chat--syntax-propertize-function beg fontify-end))))
+      ;; These properties tell the comments and code blocks, where there
+      ;; are no code spans: look for the spans again once they're set.
+      (let ((eca-chat--code-spans nil))
+        (funcall eca-chat--syntax-propertize-function beg fontify-end))
+      (when eca-chat--code-spans
+        (setq eca-chat--code-spans (list (car eca-chat--code-spans)))))))
 
 (defun eca-chat--font-lock-extend-region-function (beg end old-len)
   "Extend Markdown font-lock region from BEG to END with OLD-LEN."
@@ -521,6 +534,22 @@ Set this to nil if typing in large ECA chat buffers is slow."
               (markdown-syntax-propertize-extend-region beg end)))
         (markdown-syntax-propertize-extend-region beg end)))))
 
+(defun eca-chat--fontify-chunk (start)
+  "Fontify a whole chunk from START, whatever markup it hides.
+Since Emacs 29, `jit-lock-function' ends chunks where text turns
+invisible: every few characters in a chat, which hides its markup.
+Font-lock covers the whole paragraph for each chunk, and jit-lock takes
+only the chunk as done if another of the `jit-lock-functions' doesn't
+tell the bounds it covered, like the one of `goto-address-mode' (#357).
+`jit-lock-function' runs next, with nothing left to do unless it has to
+defer the fontification."
+  (unless (or (not jit-lock-mode)
+              memory-full
+              (and jit-lock-defer-timer
+                   (or (not (eq jit-lock-defer-time 0))
+                       (input-pending-p))))
+    (jit-lock-fontify-now start (+ start jit-lock-chunk-size))))
+
 (defun eca-chat--install-fontification-overrides ()
   "Install ECA chat fontification wrappers in current buffer."
   (unless (eq syntax-propertize-function #'eca-chat--syntax-propertize)
@@ -534,6 +563,8 @@ Set this to nil if typing in large ECA chat buffers is slow."
                #'markdown-font-lock-extend-region-function t)
   (add-hook 'jit-lock-after-change-extend-region-functions
             #'eca-chat--font-lock-extend-region-function t t)
+  ;; Before `jit-lock-function', added once font-lock gets enabled.
+  (add-hook 'fontification-functions #'eca-chat--fontify-chunk -50 t)
   (setq-local font-lock-fontify-region-function #'eca-chat--fontify-region))
 
 (defvar-local eca-chat--tool-call-prepare-counters (make-hash-table :test 'equal)
@@ -4772,6 +4803,69 @@ Return nil when BEG..END is not next to any tagged run."
       (unless (and (= lo (point-min)) (>= hi limit))
         (cons lo (max hi end))))))
 
+(defun eca-chat--find-code-spans (pos)
+  "Return the `eca-chat--code-spans' of the paragraph at POS."
+  (save-excursion
+    (let ((end (progn (goto-char pos)
+                      (markdown-end-of-text-block)
+                      (point)))
+          ;; From after POS: at the start of a paragraph, markdown goes
+          ;; to the start of the previous one.
+          (beg (progn (goto-char (min (1+ pos) (point-max)))
+                      (markdown-beginning-of-text-block)
+                      (point)))
+          spans)
+      (while (markdown-match-code end)
+        (push (match-data t) spans))
+      (list (current-buffer) beg end (vconcat (nreverse spans))
+            (match-data t)))))
+
+(defun eca-chat--code-span-index (spans pos)
+  "Return the index of the first of SPANS ending at POS or after.
+Return the number of SPANS when none does."
+  (let ((low 0)
+        (high (length spans)))
+    (while (< low high)
+      (let ((mid (/ (+ low high) 2)))
+        (if (< (nth 1 (aref spans mid)) pos)
+            (setq low (1+ mid))
+          (setq high mid))))
+    low))
+
+(defun eca-chat--inline-code-at-pos-a (orig pos &optional from)
+  "Look for the code span at POS among the ones of its paragraph.
+ORIG is `markdown-inline-code-at-pos', called with POS and FROM.  It
+scans the paragraph from its start for each emphasis candidate, which
+makes fontifying a long one grow with the square of its length (#357).
+A font-lock pass scans it once here, and then looks its spans up.
+Table rows are left to ORIG, as they don't share code spans.  FROM, the
+position to look for code spans from, is only passed on when non-nil,
+as `markdown-mode' before 2.7 takes POS only."
+  (cond
+   ((and (eq (car eca-chat--code-spans) (current-buffer))
+         (not (eca-table--table-line-at-p pos)))
+    (pcase-let ((`(,_ ,beg ,end . ,_) eca-chat--code-spans))
+      (unless (and beg (<= beg pos) (< pos end))
+        (setq eca-chat--code-spans (eca-chat--find-code-spans pos))))
+    (pcase-let* ((`(,_ ,_ ,_ ,spans ,rejected) eca-chat--code-spans)
+                 (count (length spans))
+                 (index (eca-chat--code-span-index spans pos)))
+      ;; Like ORIG, tell nothing when there is no span from FROM on.
+      (when (< (if from (eca-chat--code-span-index spans (1+ from)) 0)
+               count)
+        ;; Past the last span, ORIG goes by the last match it rejected,
+        ;; one in a code block or a comment.  Emphasis then doesn't run
+        ;; into a code block, hiding its markup there.
+        (set-match-data (if (< index count) (aref spans index) rejected))
+        (let ((group (if (eq (char-after (match-beginning 0)) ?`) 0 1)))
+          (and (<= (match-beginning group) pos)
+               (> (match-end 0) pos))))))
+   (from (funcall orig pos from))
+   (t (funcall orig pos))))
+
+(advice-add 'markdown-inline-code-at-pos :around
+            #'eca-chat--inline-code-at-pos-a)
+
 (defun eca-chat--fontify-region (beg end &optional loudly)
   "Custom `font-lock-fontify-region-function' for chat buffers.
 Walks BEG..END in `eca-no-fontify' property runs.  For each
@@ -4795,11 +4889,21 @@ fresh, un-tagged content, so on the next redisplay jit-lock asks
 this function to refontify, the property is gone and the default
 fontifier runs normally.
 
-Returns `(jit-lock-bounds BEG . END)' so jit-lock's bookkeeping
-matches the region we considered."
-  (let ((pos beg)
-        (fontify-end (min (eca-chat--fontification-history-end end)
-                          (1+ (buffer-size)))))
+Returns `(jit-lock-bounds BEG . END)' with the bounds font-lock
+extended the region to, which markdown does to whole paragraphs.
+Told only of the chunk it asked for, jit-lock would fontify a long
+paragraph again for each of its chunks, hanging Emacs (#357)."
+  (let* ((pos beg)
+         (fontify-end (min (eca-chat--fontification-history-end end)
+                           (1+ (buffer-size))))
+         (done-beg beg)
+         (done-end end)
+         (fontify (lambda (from to)
+                    (let ((eca-chat--code-spans (list (current-buffer))))
+                      (pcase (font-lock-default-fontify-region from to loudly)
+                        (`(jit-lock-bounds ,real-beg . ,real-end)
+                         (setq done-beg (min done-beg real-beg)
+                               done-end (max done-end real-end))))))))
     (while (< pos fontify-end)
       (let ((skip (get-text-property pos 'eca-no-fontify))
             (next (or (next-single-property-change
@@ -4815,12 +4919,12 @@ matches the region we considered."
                     (save-restriction
                       (narrow-to-region (car stretch) (cdr stretch))
                       (let ((font-lock-dont-widen t))
-                        (font-lock-default-fontify-region pos next loudly)))
+                        (funcall fontify pos next)))
                   ;; Match data out of the narrowing, see the docstring.
-                  (error (font-lock-default-fontify-region pos next loudly))))
-            (font-lock-default-fontify-region pos next loudly)))
-        (setq pos next))))
-  `(jit-lock-bounds ,beg . ,end))
+                  (error (funcall fontify pos next))))
+            (funcall fontify pos next)))
+        (setq pos next)))
+    `(jit-lock-bounds ,done-beg . ,done-end)))
 
 (defun eca-chat--font-lock-ensure (beg end)
   "Fontify BEG to END without shifting visible chat windows.
