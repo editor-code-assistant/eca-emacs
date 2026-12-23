@@ -1286,6 +1286,7 @@ Nil when no batch is being accepted.")
 (defvar-local eca-chat--fontify-timer nil
   "Idle timer that defers `font-lock-ensure' during streaming.")
 (defvar-local eca-chat--progress-text "")
+(defvar-local eca-chat--progress-start-time nil)
 (defvar-local eca-chat--last-user-message-pos nil)
 (defvar-local eca-chat--last-response-copy-start nil
   "Buffer position where the latest assistant response starts.")
@@ -1564,6 +1565,7 @@ as settings) and drops the chat from the session registry.  The
 chat is never deleted server-side: it stays resumable and the
 server retention cleanup takes care of old chats.  Delete
 explicitly with `eca-chat-delete' or the /delete-chat command."
+  (eca-chat--spinner-stop)
   (when (eca-chat--user-initiated-kill-p)
     (eca-chat--stream-flush)
     (let ((buffer (current-buffer))
@@ -1612,25 +1614,29 @@ text.  A nil POS runs BODY unchanged."
 Skip the ticks run where the text must not change, see
 `eca--text-change-unsafe-p': CALLBACK renders the spinner in the
 buffer."
-  (eca-chat--allow-write
-   (setq eca-chat--spinner-timer
-         (run-with-timer
-          0
-          0.5
-          (lambda ()
-            (when (and eca-chat--spinner-timer
-                       (not (eca--text-change-unsafe-p)))
-              (if (eq 3 (length eca-chat--spinner-string))
-                  (setq eca-chat--spinner-string ".")
-                (setq eca-chat--spinner-string (concat eca-chat--spinner-string ".")))
-              (funcall callback)))))))
+  (let ((buffer (current-buffer)))
+    (setq eca-chat--spinner-timer
+          (run-with-timer
+           0 0.5
+           (lambda ()
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (when (and eca-chat--spinner-timer
+                            (not (eca--text-change-unsafe-p)))
+                   (setq eca-chat--spinner-string
+                         (if (= 3 (length eca-chat--spinner-string))
+                             "."
+                           (concat eca-chat--spinner-string ".")))
+                   (funcall callback)))))))))
 
 (defun eca-chat--spinner-stop ()
-  "Stop modeline spinner."
+  "Stop the spinner and clear the current progress status."
   (when eca-chat--spinner-timer
     (cancel-timer eca-chat--spinner-timer)
     (setq eca-chat--spinner-timer nil))
-  (setq eca-chat--spinner-string ""))
+  (setq eca-chat--spinner-string ""
+        eca-chat--progress-text ""
+        eca-chat--progress-start-time nil))
 
 (defun eca-chat--time->presentable-time (ms)
   "Return a propertized presentable time for MS."
@@ -2475,6 +2481,8 @@ Recovery path for a corrupted prompt block (see #305)."
 
 (defun eca-chat--clear (&optional new-prompt-content)
   "Clear the chat for SESSION and then insert NEW-PROMPT-CONTENT."
+  (unless eca-chat--chat-loading
+    (eca-chat--spinner-stop))
   (eca-chat--stream-flush)
   (let ((inhibit-read-only t))
     (erase-buffer)
@@ -2674,6 +2682,8 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
                                        (when (buffer-live-p buf)
                                          (with-current-buffer buf
                                            (when (eq eca-chat--chat-loading 'stopping)
+                                             (eca-chat--spinner-stop)
+                                             (eca-chat--refresh-progress buf)
                                              (eca-chat--set-chat-loading session nil)))))))))
       (_
        ;; nil — full stop
@@ -5404,31 +5414,19 @@ workspace ROOTS."
 
 
 (defun eca-chat--refresh-progress (chat-buffer)
-  "Refresh the progress TEXT for CHAT-BUFFER.
-No-op when the progress overlay is missing (inconsistent buffer
-state, see #283)."
+  "Refresh the progress indicator in CHAT-BUFFER, if present."
   (when (buffer-live-p chat-buffer)
-    (eca-chat--with-current-buffer chat-buffer
-      (save-excursion
-        (when-let* ((ov (eca-chat--prompt-progress-field-ov))
-                    ;; Pad the spinner to a fixed width so the line width
-                    ;; doesn't oscillate on every spinner tick (#268).
-                    (spinner (if (string-empty-p eca-chat--spinner-string)
-                                 ""
-                               (format "%-3s" eca-chat--spinner-string)))
-                    (progress (if (string-empty-p eca-chat--progress-text)
-                                  ""
-                                (concat "\n" eca-chat--progress-text))))
-          ;; Skip the delete/re-insert when nothing changed, avoiding
-          ;; redisplay churn while streaming.
-          (unless (string= (concat progress spinner)
-                           (buffer-substring-no-properties
-                            (overlay-start ov) (overlay-end ov)))
-            (goto-char (overlay-start ov))
-            (delete-region (point) (overlay-end ov))
-            (eca-chat--insert (propertize progress
-                                          'font-lock-face 'eca-chat-system-messages-face)
-                              spinner)))))))
+    (with-current-buffer chat-buffer
+      (when-let* ((ov (eca-chat--prompt-progress-field-ov)))
+        ;; Editing the buffer on every tick would clear the prompt's undo history.
+        (overlay-put ov 'before-string
+                     (unless (string-empty-p eca-chat--progress-text)
+                       (concat (propertize (concat "\n" eca-chat--progress-text)
+                                           'face 'eca-chat-system-messages-face)
+                               ;; Keep the time still as the spinner moves (#268).
+                               (format "%-3s" eca-chat--spinner-string)
+                               (when eca-chat--progress-start-time
+                                 (eca-chat--elapsed-time-string eca-chat--progress-start-time)))))))))
 
 (defun eca-chat--go-to-overlay (ov-key range-min range-max first?)
   "Navigate to overlay matching OV-KEY in RANGE-MIN..RANGE-MAX.
@@ -6640,7 +6638,8 @@ the job instead of the time it took, see
                        (eca-chat--background-job-status
                         session content (plist-get tracked :job))))
          (time (unless job-status
-                 (when-let* ((ms (plist-get content :totalTimeMs)))
+                 (when-let* ((ms (plist-get content :totalTimeMs))
+                             ((>= ms 1000)))
                    (concat " " (eca-chat--time->presentable-time ms)))))
          (status (or job-status
                      (eca-chat--tool-call-status-symbol
@@ -7108,7 +7107,10 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
        (unless parent-tool-call-id
          (pcase (plist-get content :state)
            ("running"
-            (setq-local eca-chat--progress-text (plist-get content :text))
+            (let ((text (or (plist-get content :text) "")))
+              (unless (equal text eca-chat--progress-text)
+                (setq eca-chat--progress-text text
+                      eca-chat--progress-start-time (current-time))))
             (unless eca-chat--spinner-timer
               (eca-chat--spinner-start
                (lambda ()
@@ -7116,12 +7118,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
             (eca-chat--refresh-progress chat-buffer))
            ("finished"
             (eca-chat--insert-turn-sources)
+            (eca-chat--spinner-stop)
+            (eca-chat--tool-call-elapsed-stop-all)
             (pcase eca-chat--chat-loading
               ('stopping
                ;; Stopped prompt confirmed — minimal cleanup, no trailing newline
-               (setq-local eca-chat--progress-text "")
-               (eca-chat--spinner-stop)
-               (eca-chat--tool-call-elapsed-stop-all)
                (when (timerp eca-chat--fontify-timer)
                  (cancel-timer eca-chat--fontify-timer)
                  (setq eca-chat--fontify-timer nil))
@@ -7140,9 +7141,6 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                (run-hooks 'eca-chat-finished-hook))
               ('t
                ;; Normal completion
-               (setq-local eca-chat--progress-text "")
-               (eca-chat--spinner-stop)
-               (eca-chat--tool-call-elapsed-stop-all)
                ;; The next prompt adds the empty line.
                (unless (save-excursion
                          (goto-char (eca-chat--content-insertion-point))
@@ -7181,9 +7179,6 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                ;; duplicate `finished' (the case 19aa392 guarded against)
                ;; still cannot insert a second newline or re-trigger a
                ;; queued prompt.
-               (setq-local eca-chat--progress-text "")
-               (eca-chat--spinner-stop)
-               (eca-chat--tool-call-elapsed-stop-all)
                (eca-chat--refresh-progress chat-buffer)))))))
       ("usage"
        (progn
