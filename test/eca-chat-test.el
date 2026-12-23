@@ -7467,7 +7467,8 @@ PROPS override the ones of `eca-chat-test--tool-call-content'."
                           (goto-char (eca-chat-test--label-start id))
                           (buffer-substring-no-properties (point) (line-end-position)))))
               (render "toolCalled" "t1" :totalTimeMs 2000)
-              (render "toolCalled" "t2" :error t)
+              ;; Too fast to show its time.
+              (render "toolCalled" "t2" :error t :totalTimeMs 999)
               (render "toolCallRejected" "t3")
               ;; Without a double space where they were.
               (expect (label "t1") :to-equal

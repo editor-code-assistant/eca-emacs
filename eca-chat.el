@@ -6638,7 +6638,8 @@ the job instead of the time it took, see
                        (eca-chat--background-job-status
                         session content (plist-get tracked :job))))
          (time (unless job-status
-                 (when-let* ((ms (plist-get content :totalTimeMs)))
+                 (when-let* ((ms (plist-get content :totalTimeMs))
+                             ((>= ms 1000)))
                    (concat " " (eca-chat--time->presentable-time ms)))))
          (status (or job-status
                      (eca-chat--tool-call-status-symbol
