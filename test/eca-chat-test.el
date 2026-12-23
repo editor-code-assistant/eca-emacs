@@ -3894,6 +3894,38 @@ detected even on filesystems with a coarse modtime resolution."
             (eca-chat--stream-cancel))
           (kill-buffer buf))))))
 
+(describe "Chat progress time"
+  (it "ticks in its own buffer and resets only when the status changes"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session))
+          (now 100))
+      (unwind-protect
+          (with-current-buffer buf
+            (cl-letf (((symbol-function 'current-time) (lambda () (seconds-to-time now))))
+              (cl-flet ((status (text)
+                          (eca-chat--render-content session buf "system"
+                                                    (list :type "progress" :state "running" :text text) nil))
+                        (label ()
+                          (overlay-get (eca-chat--prompt-progress-field-ov) 'before-string)))
+                (let ((tick (car (eca-chat-test--capture-timers (lambda () (status "Generating"))))))
+                  (setq now 110)
+                  (status "Generating")
+                  (goto-char (point-max))
+                  (buffer-enable-undo)
+                  (insert "draft")
+                  (undo-boundary)
+                  (setq now 123)
+                  (with-temp-buffer (eca-chat-test--run-timer tick))
+                  (expect (label) :to-match "Generating[.] +23s")
+                  (undo-only 1)
+                  (expect (eca-chat-test--prompt-text buf) :to-equal "")
+                  (status "Calling tool")
+                  (expect (label) :to-match "Calling tool[.] +0s")
+                  (eca-chat--render-content session buf "system" '(:type "progress" :state "finished") nil)
+                  (expect (label) :to-be nil)))))
+        (with-current-buffer buf (eca-chat--spinner-stop))
+        (kill-buffer buf)))))
+
 (describe "eca-chat periodic timers during redisplay (#335)"
   (it "skips the spinner ticks run during redisplay"
     (with-temp-buffer
