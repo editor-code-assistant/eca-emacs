@@ -31,6 +31,8 @@
 
 (require 'evil nil t)
 
+(autoload 'eca-chat-timeline "eca-chat-timeline" nil t)
+
 ;; Variables
 
 (eval-and-compile
@@ -482,6 +484,14 @@ Set this to nil if typing in large ECA chat buffers is slow."
 (defvar-local eca-chat--syntax-propertize-function nil
   "Original syntax propertizer wrapped by ECA chat.")
 
+(defvar eca-chat--code-spans nil
+  "Code spans of the paragraph last looked at in a font-lock pass.
+A list (BUFFER BEG END SPANS REJECTED): the chat being fontified, the
+bounds of the paragraph, a vector of the match data of its code spans,
+in order, and the match data left once no more are found.  It only has
+BUFFER until the first look, and is nil outside of a pass, see
+`eca-chat--fontify-region' and `eca-chat--inline-code-at-pos-a'.")
+
 (defun eca-chat--fontification-history-end (end)
   "Return END clipped at the prompt when prompt fontification is nil."
   (if eca-chat-fontify-prompt
@@ -490,12 +500,81 @@ Set this to nil if typing in large ECA chat buffers is slow."
         (min end prompt-start)
       end)))
 
+(defvar-local eca-chat--turn-header nil
+  "Marker at the header of the last user message of the chat.
+It starts the current turn, see `eca-chat--turn-start'.")
+
+(defun eca-chat--turn-start (pos)
+  "Start of the line of the last user message header at or before POS.
+Nil when no user message header precedes POS.  In the current turn,
+`eca-chat--turn-header' tells it: looking for the header would scan
+the turn, which can be most of the chat, for each chunk streamed in."
+  (let ((prop 'eca-chat-user-message-header)
+        (header eca-chat--turn-header))
+    (if (and header
+             (marker-position header)
+             (<= (point-min) header pos)
+             ;; A rollback deletes the header but leaves the marker.
+             (get-text-property header prop))
+        (marker-position header)
+      (let ((at (if (get-text-property pos prop)
+                    pos
+                  (previous-single-property-change pos prop))))
+        (when (and at (not (get-text-property at prop)))
+          (setq at (1- at)))
+        (when (and at (>= at (point-min)) (get-text-property at prop))
+          (save-excursion
+            (goto-char at)
+            (line-beginning-position)))))))
+
+(defun eca-chat--turn-end (pos limit)
+  "Return the start of the first user message header after POS.
+Return LIMIT when there is none before it."
+  (let* ((prop 'eca-chat-user-message-header)
+         (next (next-single-property-change pos prop nil limit)))
+    ;; From inside a header, the first change is its own end.
+    (if (and (< next limit)
+             (not (get-text-property next prop)))
+        (next-single-property-change next prop nil limit)
+      next)))
+
 (defun eca-chat--syntax-propertize (beg end)
-  "Apply syntax properties from BEG to END, respecting prompt settings."
+  "Apply syntax properties from BEG to END, respecting prompt settings.
+One turn at a time: a code fence left open in a turn would otherwise
+pair with one of a later turn, making the text between them code."
   (let ((fontify-end (eca-chat--fontification-history-end end)))
     (when (and eca-chat--syntax-propertize-function
                (< beg fontify-end))
-      (funcall eca-chat--syntax-propertize-function beg fontify-end))))
+      ;; These properties tell the comments and code blocks, where there
+      ;; are no code spans: look for the spans again once they're set.
+      (let ((eca-chat--code-spans nil))
+        (while (< beg fontify-end)
+          (let ((turn-end (eca-chat--turn-end beg fontify-end)))
+            (funcall eca-chat--syntax-propertize-function beg turn-end)
+            (setq beg turn-end))))
+      (when eca-chat--code-spans
+        (setq eca-chat--code-spans (list (car eca-chat--code-spans)))))))
+
+(defun eca-chat--find-previous-block-a (orig)
+  "Look for a code fence left open in the turn of point only.
+ORIG is `markdown-find-previous-block'.  It scans the text properties
+back to the beginning of the chat, for each chunk streamed in and each
+character typed in the prompt (#333), while a fence never spans a user
+message header.
+
+Narrow this search only, not all of markdown's propertizing: Emacs has
+a single `syntax-ppss' cache for narrowed buffers, the one of the last
+narrowing.  `eca-chat--fontify-region' narrows too, so each of them
+would drop the cache of the other and parse the whole turn again."
+  (let ((turn-start (and (derived-mode-p 'eca-chat-mode)
+                         (eca-chat--turn-start (point)))))
+    (save-restriction
+      (when turn-start
+        (narrow-to-region turn-start (point-max)))
+      (funcall orig))))
+
+(advice-add 'markdown-find-previous-block :around
+            #'eca-chat--find-previous-block-a)
 
 (defun eca-chat--font-lock-extend-region-function (beg end old-len)
   "Extend Markdown font-lock region from BEG to END with OLD-LEN."
@@ -519,6 +598,22 @@ Set this to nil if typing in large ECA chat buffers is slow."
               (markdown-syntax-propertize-extend-region beg end)))
         (markdown-syntax-propertize-extend-region beg end)))))
 
+(defun eca-chat--fontify-chunk (start)
+  "Fontify a whole chunk from START, whatever markup it hides.
+Since Emacs 29, `jit-lock-function' ends chunks where text turns
+invisible: every few characters in a chat, which hides its markup.
+Font-lock covers the whole paragraph for each chunk, and jit-lock takes
+only the chunk as done if another of the `jit-lock-functions' doesn't
+tell the bounds it covered, like the one of `goto-address-mode' (#357).
+`jit-lock-function' runs next, with nothing left to do unless it has to
+defer the fontification."
+  (unless (or (not jit-lock-mode)
+              memory-full
+              (and jit-lock-defer-timer
+                   (or (not (eq jit-lock-defer-time 0))
+                       (input-pending-p))))
+    (jit-lock-fontify-now start (+ start jit-lock-chunk-size))))
+
 (defun eca-chat--install-fontification-overrides ()
   "Install ECA chat fontification wrappers in current buffer."
   (unless (eq syntax-propertize-function #'eca-chat--syntax-propertize)
@@ -532,6 +627,8 @@ Set this to nil if typing in large ECA chat buffers is slow."
                #'markdown-font-lock-extend-region-function t)
   (add-hook 'jit-lock-after-change-extend-region-functions
             #'eca-chat--font-lock-extend-region-function t t)
+  ;; Before `jit-lock-function', added once font-lock gets enabled.
+  (add-hook 'fontification-functions #'eca-chat--fontify-chunk -50 t)
   (setq-local font-lock-fontify-region-function #'eca-chat--fontify-region))
 
 (defvar-local eca-chat--tool-call-prepare-counters (make-hash-table :test 'equal)
@@ -1148,6 +1245,9 @@ Set when that line shows for a turn that ended, nil again when the
 next turn starts.  Meanwhile the mode line leaves out the
 `:elapsed-time' and `:tps' modules, which would tell them again.
 See `eca-chat--insert-turn-usage'.")
+(defvar-local eca-chat--turn-sources nil
+  "The sources cited by the answer of the running turn, newest first.
+Each is a (URL . TITLE) cons.  See `eca-chat--insert-turn-sources'.")
 (defvar-local eca-chat--modeline-timer nil
   "Timer that refreshes the mode-line every second during loading.")
 (defvar-local eca-chat--mode-line-layout-cache nil
@@ -1186,6 +1286,7 @@ Nil when no batch is being accepted.")
 (defvar-local eca-chat--fontify-timer nil
   "Idle timer that defers `font-lock-ensure' during streaming.")
 (defvar-local eca-chat--progress-text "")
+(defvar-local eca-chat--progress-start-time nil)
 (defvar-local eca-chat--last-user-message-pos nil)
 (defvar-local eca-chat--last-response-copy-start nil
   "Buffer position where the latest assistant response starts.")
@@ -1464,6 +1565,7 @@ as settings) and drops the chat from the session registry.  The
 chat is never deleted server-side: it stays resumable and the
 server retention cleanup takes care of old chats.  Delete
 explicitly with `eca-chat-delete' or the /delete-chat command."
+  (eca-chat--spinner-stop)
   (when (eca-chat--user-initiated-kill-p)
     (eca-chat--stream-flush)
     (let ((buffer (current-buffer))
@@ -1512,25 +1614,29 @@ text.  A nil POS runs BODY unchanged."
 Skip the ticks run where the text must not change, see
 `eca--text-change-unsafe-p': CALLBACK renders the spinner in the
 buffer."
-  (eca-chat--allow-write
-   (setq eca-chat--spinner-timer
-         (run-with-timer
-          0
-          0.5
-          (lambda ()
-            (when (and eca-chat--spinner-timer
-                       (not (eca--text-change-unsafe-p)))
-              (if (eq 3 (length eca-chat--spinner-string))
-                  (setq eca-chat--spinner-string ".")
-                (setq eca-chat--spinner-string (concat eca-chat--spinner-string ".")))
-              (funcall callback)))))))
+  (let ((buffer (current-buffer)))
+    (setq eca-chat--spinner-timer
+          (run-with-timer
+           0 0.5
+           (lambda ()
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (when (and eca-chat--spinner-timer
+                            (not (eca--text-change-unsafe-p)))
+                   (setq eca-chat--spinner-string
+                         (if (= 3 (length eca-chat--spinner-string))
+                             "."
+                           (concat eca-chat--spinner-string ".")))
+                   (funcall callback)))))))))
 
 (defun eca-chat--spinner-stop ()
-  "Stop modeline spinner."
+  "Stop the spinner and clear the current progress status."
   (when eca-chat--spinner-timer
     (cancel-timer eca-chat--spinner-timer)
     (setq eca-chat--spinner-timer nil))
-  (setq eca-chat--spinner-string ""))
+  (setq eca-chat--spinner-string ""
+        eca-chat--progress-text ""
+        eca-chat--progress-start-time nil))
 
 (defun eca-chat--time->presentable-time (ms)
   "Return a propertized presentable time for MS."
@@ -2375,6 +2481,8 @@ Recovery path for a corrupted prompt block (see #305)."
 
 (defun eca-chat--clear (&optional new-prompt-content)
   "Clear the chat for SESSION and then insert NEW-PROMPT-CONTENT."
+  (unless eca-chat--chat-loading
+    (eca-chat--spinner-stop))
   (eca-chat--stream-flush)
   (let ((inhibit-read-only t))
     (erase-buffer)
@@ -2393,11 +2501,13 @@ Recovery path for a corrupted prompt block (see #305)."
     (setq-local eca-chat--modeline-timer nil))
   (setq-local eca-chat--chat-loading nil)
   (setq-local eca-chat--turn-usage-told nil)
+  (setq-local eca-chat--turn-sources nil)
   (eca-chat--clear-unread)
   (setq-local eca-chat--steered-prompt nil)
   (setq-local eca-chat--queued-prompt nil)
   (setq-local eca-chat--welcome-shown nil)
   (setq-local eca-chat--last-user-message-pos nil)
+  (setq-local eca-chat--turn-header nil)
   (setq-local eca-chat--history-before-cursor nil)
   (setq-local eca-chat--history-after-cursor nil)
   (setq-local eca-chat--history-compaction-cursor nil)
@@ -2495,6 +2605,8 @@ after it move back with the text."
       (remhash content-id eca-chat-expandable--id->ov)
       ;; Its bar evaporates with its text.
       (delete-region start end)
+      ;; The blocks around it may stack now.
+      (eca-chat--expandable-restack-before start)
       (eca-chat--shift-saved-positions end (- start end)))))
 
 (defun eca-chat--remove-flag (session content-id)
@@ -2506,8 +2618,10 @@ after it move back with the text."
   (eca-chat--delete-flag content-id))
 
 (defun eca-chat--add-flag (session content-id)
-  "Ask for a flag name and add it after CONTENT-ID via SESSION.
-CONTENT-ID is the id of any block: a user message, a tool call..."
+  "Ask for a flag name and add it after non-flag block CONTENT-ID via SESSION."
+  (when-let* ((block (eca-chat--get-expandable-content content-id))
+              ((overlay-get block 'eca-chat--flag-text)))
+    (user-error "Cannot flag another flag"))
   (let ((flag-text (read-string "Flag: ")))
     (unless (string-empty-p flag-text)
       (eca-api-request-sync session
@@ -2536,6 +2650,8 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
        ;; A new turn: the mode line tells its time and speed again,
        ;; not the speed of the previous turn's last response.
        (setq-local eca-chat--turn-usage-told nil)
+       ;; Left by a turn whose stop the server never confirmed.
+       (setq-local eca-chat--turn-sources nil)
        (setq-local eca-chat--message-output-tps nil)
        (let ((buf (current-buffer))
              (timer nil))
@@ -2566,6 +2682,8 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
                                        (when (buffer-live-p buf)
                                          (with-current-buffer buf
                                            (when (eq eca-chat--chat-loading 'stopping)
+                                             (eca-chat--spinner-stop)
+                                             (eca-chat--refresh-progress buf)
                                              (eca-chat--set-chat-loading session nil)))))))))
       (_
        ;; nil — full stop
@@ -2619,12 +2737,15 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
     (eca-chat--insert "\n")))
 
 (defun eca-chat--key-pressed-queue ()
-  "Queue the current prompt to be sent after the running prompt finishes."
+  "Queue the current prompt to be sent after the running prompt finishes.
+Commands the client runs itself, like /resume, run right away instead,
+see `eca-chat--run-client-command'."
   (interactive)
   (eca-chat--allow-write
    (let ((prompt (or (eca-chat--prompt-content) "")))
      (when (and (not (string-empty-p prompt))
-                eca-chat--chat-loading)
+                eca-chat--chat-loading
+                (not (eca-chat--run-client-command prompt)))
        (eca-chat--queue-prompt prompt)))))
 
 (defmacro eca-chat--cached-overlay (cache-var prop)
@@ -3210,37 +3331,61 @@ without finalizing it)."
       (append (nreverse contexts)
               (eca-chat--raw-prompt-contexts)))))
 
+(defconst eca-chat--resume-command-regexp
+  "\\`/resume\\(?:[[:blank:]]+\\(.+\\)\\)?\\'"
+  "Match the /resume command, which the client runs itself.
+Group 1 is the text typed after it, if any.")
+
+(defun eca-chat--run-client-command (prompt)
+  "Run PROMPT when it's a command the client runs itself, like /resume.
+Return non-nil when it was one: the prompt is then cleared and kept
+in the prompt history, like a sent one, but not sent to the server.
+/resume opens the picker of `eca-chat-resume', as the resume link of
+new chats does, the text after it filtering the chats."
+  (when (stringp prompt)
+    (let ((prompt (string-trim (substring-no-properties prompt))))
+      (when (string-match eca-chat--resume-command-regexp prompt)
+        (let ((query (match-string 1 prompt)))
+          (add-to-list 'eca-chat--history prompt)
+          (setq eca-chat--history-index -1)
+          (eca-chat--set-prompt "")
+          (eca-chat-resume query)
+          t)))))
+
 (defun eca-chat--send-prompt (session prompt)
-  "Send PROMPT to server for SESSION."
+  "Send PROMPT to server for SESSION.
+Commands the client runs itself, like /resume, run instead, see
+`eca-chat--run-client-command'."
   (when eca-chat--closed
     (user-error (eca-error "This chat is closed")))
-  (let* ((prompt-contexts (eca-chat--extract-contexts-from-prompt))
-         (refined-contexts (->> (append eca-chat--context prompt-contexts)
-                                (-map #'eca-chat--refine-context)
-                                (-keep #'eca-chat--materialize-context))))
-    (when eca-chat--welcome-shown (eca-chat--clear))
-    (add-to-list 'eca-chat--history prompt)
-    (setq eca-chat--history-index -1)
-    (eca-chat--set-prompt "")
-    (eca-chat--set-chat-loading session t)
-    (eca-api-request-async
-     session
-     :method "chat/prompt"
-     :params (append (list :message (eca-chat--normalize-prompt prompt)
-                           :request-id (cl-incf eca-chat--last-request-id)
-                           :chatId eca-chat--id
-                           :model (eca-chat--model)
-                           :agent (eca-chat--agent)
-                           :contexts (vconcat refined-contexts))
-                     (when-let* ((variant (eca-chat--variant)))
-                       (list :variant variant))
-                     (when (eca-chat--trust)
-                       (list :trust t)))
-     ;; The chat-id is already set buffer-locally at chat creation
-     ;; time, so the prompt response carries no information we need
-     ;; to act on.  Pass `#'ignore' (rather than nil) so the response
-     ;; dispatcher still removes the pending-handler entry.
-     :success-callback #'ignore)))
+  (unless (eca-chat--run-client-command prompt)
+    (let* ((prompt-contexts (eca-chat--extract-contexts-from-prompt))
+           (refined-contexts (->> (append eca-chat--context prompt-contexts)
+                                  (-map #'eca-chat--refine-context)
+                                  (-keep #'eca-chat--materialize-context))))
+      (when eca-chat--welcome-shown (eca-chat--clear))
+      (add-to-list 'eca-chat--history prompt)
+      (setq eca-chat--history-index -1)
+      (eca-chat--set-prompt "")
+      (eca-chat--set-chat-loading session t)
+      (eca-api-request-async
+       session
+       :method "chat/prompt"
+       :params (append (list :message (eca-chat--normalize-prompt prompt)
+                             :request-id (cl-incf eca-chat--last-request-id)
+                             :chatId eca-chat--id
+                             :model (eca-chat--model)
+                             :agent (eca-chat--agent)
+                             :contexts (vconcat refined-contexts))
+                       (when-let* ((variant (eca-chat--variant)))
+                         (list :variant variant))
+                       (when (eca-chat--trust)
+                         (list :trust t)))
+       ;; The chat-id is already set buffer-locally at chat creation
+       ;; time, so the prompt response carries no information we need
+       ;; to act on.  Pass `#'ignore' (rather than nil) so the response
+       ;; dispatcher still removes the pending-handler entry.
+       :success-callback #'ignore))))
 
 (defun eca-chat--queued-prompt-display-string (text)
   "Return a display string for queued prompt TEXT, truncated to 40 chars."
@@ -3464,8 +3609,7 @@ characters as part of the URL."
 
       ;; check is inside a expandable text
       ((eca-chat--expandable-content-at-point)
-       (let ((ov (eca-chat--expandable-content-at-point)))
-         (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id))))
+       (eca-chat--expandable-toggle-at-point (eca-chat--expandable-content-at-point)))
 
       ;; follow markdown link [text](url) or a bare URL, even when the URL
       ;; is wrapped in emphasis like **https://...** (face is then a list,
@@ -3485,6 +3629,10 @@ characters as part of the URL."
       ;; pending question — block normal send/steer
       (eca-chat--pending-questions nil)
 
+      ;; commands the client runs itself, like /resume, also while a
+      ;; prompt runs, instead of steering them into it
+      ((eca-chat--run-client-command prompt))
+
       ;; check prompt
       ((and (not (string-empty-p prompt))
             (not eca-chat--chat-loading))
@@ -3503,7 +3651,7 @@ characters as part of the URL."
    ;; expandable toggle
    ((eca-chat--expandable-content-at-point)
     (eca-chat--allow-write
-     (eca-chat--expandable-content-toggle (overlay-get (eca-chat--expandable-content-at-point) 'eca-chat--expandable-content-id))))
+     (eca-chat--expandable-toggle-at-point (eca-chat--expandable-content-at-point))))
 
    ;; context completion
    ((and (eca-chat--prompt-context-field-ov)
@@ -3533,19 +3681,17 @@ the current line, making this predicate true at any end of line)."
     (and prompt-start
          (>= (point) prompt-start))))
 
-(defun eca-chat--header-line-string (session)
-  "Update chat header line for SESSION."
+(defun eca-chat--header-line-options (session)
+  "Return the model, agent, variant and MCP controls for SESSION."
   (when session
     (let ((model-keymap (make-sparse-keymap))
           (agent-keymap (make-sparse-keymap))
           (variant-keymap (make-sparse-keymap))
-          (mcp-keymap (make-sparse-keymap))
-          (gear-keymap (make-sparse-keymap)))
+          (mcp-keymap (make-sparse-keymap)))
       (define-key model-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-model)
       (define-key agent-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-agent)
       (define-key variant-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-variant)
       (define-key mcp-keymap (kbd "<header-line> <mouse-1>") #'eca-mcp-details)
-      (define-key gear-keymap (kbd "<header-line> <mouse-1>") #'eca-mcp-open-menu)
       (append
        (list (propertize "model:"
                          'font-lock-face 'eca-chat-option-key-face
@@ -3586,14 +3732,36 @@ the current line, making this predicate true at any end of line)."
                                                summary)
                (propertize summary
                            'pointer 'hand
-                           'keymap mcp-keymap))
-             (propertize
-              " "
-              'display '(space :align-to (- right 2)))
-             (propertize "⚙"
-                         'font-lock-face 'eca-chat-option-key-face
-                         'pointer 'hand
-                         'keymap gear-keymap))))))
+                           'keymap mcp-keymap)))))))
+
+(defun eca-chat--header-timeline-button (options)
+  "Return the timeline button if it fits between OPTIONS and the gear."
+  ;; Don't collect or sort the timeline during redisplay.
+  (when (cl-loop for ov being the hash-values of eca-chat-expandable--id->ov
+                 thereis (and (eq (overlay-buffer ov) (current-buffer))
+                              (or (overlay-get ov 'eca-chat--user-message-id)
+                                  (overlay-get ov 'eca-chat--flag-text))))
+    (let* ((icon (propertize "⌕" 'face '(eca-chat-option-key-face header-line)))
+           (width (eca-chat--string-pixel-width icon))
+           (left (propertize (apply #'concat options) 'face 'header-line)))
+      ;; Two columns for the gear, plus two on each side of the button.
+      (when (<= (+ (eca-chat--string-pixel-width left) width (* 6 (frame-char-width)))
+                (window-body-width nil t))
+        (let ((map (make-sparse-keymap)))
+          (define-key map (kbd "<header-line> <mouse-1>") #'eca-chat-timeline)
+          (list (propertize " " 'display `(space :align-to (- right 4 (,width))))
+                (propertize icon 'keymap map 'pointer 'hand
+                            'help-echo "Search your messages and flags (C-c C-S-h)")))))))
+
+(defun eca-chat--header-line-string (session)
+  "Return the chat header line for SESSION."
+  (when-let* ((options (eca-chat--header-line-options session)))
+    (let ((gear-keymap (make-sparse-keymap)))
+      (define-key gear-keymap (kbd "<header-line> <mouse-1>") #'eca-settings-open-menu)
+      (append options (eca-chat--header-timeline-button options)
+              (list (propertize " " 'display '(space :align-to (- right 2)))
+                    (propertize "⚙" 'font-lock-face 'eca-chat-option-key-face
+                                'pointer 'hand 'keymap gear-keymap))))))
 
 (defun eca-chat--number->friendly-number (n)
   "Format N as `x.yM` for |N| >= 1M, `x.yK` for |N| >= 1K.
@@ -4385,14 +4553,12 @@ are in progress."
     (_ "")))
 
 (defun eca-chat--string-pixel-width (string)
-  "Return the rendered pixel width of STRING for mode-line alignment.
-Honors `display' specs (e.g. the context bar's pixel-width spaces) and
-wide glyphs, unlike `length'.  Uses `string-pixel-width' when
-available, falling back to `string-width' on Emacsen without it."
+  "Return the pixel width of STRING for header and mode line alignment.
+Estimate it from the frame's column width without `string-pixel-width'."
   (cond
    ((string-empty-p string) 0)
    ((fboundp 'string-pixel-width) (string-pixel-width string))
-   (t (string-width string))))
+   (t (* (string-width string) (frame-char-width)))))
 
 (defun eca-chat--mode-line-pixel-width (string)
   "Return the pixel width of STRING when shown in the mode line.
@@ -4609,12 +4775,28 @@ select the resulting window."
     (goto-char (eca-chat--content-insertion-point))
     (setq-local eca-chat--last-user-message-pos (point))))
 
-(defun eca-chat--add-header (content)
-  "Add CONTENT to the chat just after last user input."
-  (when eca-chat--last-user-message-pos
-    (save-excursion
-      (goto-char eca-chat--last-user-message-pos)
-      (eca-chat--insert content))))
+(defun eca-chat--insert-turn-sources ()
+  "Insert the sources the answer of the turn cited, under the answer.
+One line each, in the order of their first citation, left out of the
+copy of the answer."
+  (when-let* ((sources (reverse eca-chat--turn-sources)))
+    (setq-local eca-chat--turn-sources nil)
+    (eca-chat--ensure-empty-line-before (eca-chat--content-insertion-point))
+    (eca-chat--refresh-copy-scopes)
+    (setq-local eca-chat--last-response-copy-start nil)
+    (setq-local eca-chat--last-response-copy-kind 'break)
+    ;; Not as markdown, which would drop the hover help and highlight.
+    (eca-chat--add-text-content
+     (propertize
+      (mapconcat (-lambda ((url . title))
+                   (make-text-button
+                    (concat "🌐 " (if (string-empty-p (or title "")) url title)) nil
+                    'action (lambda (_) (browse-url url))
+                    ;; Emacs 28 needs it for `mouse-1'.
+                    'follow-link t
+                    'help-echo url))
+                 sources "\n")
+      'eca-no-fontify t))))
 
 (defun eca-chat--align-tables (&optional from)
   "Align all markdown tables in the chat content area.
@@ -4696,6 +4878,69 @@ Return nil when BEG..END is not next to any tagged run."
       (unless (and (= lo (point-min)) (>= hi limit))
         (cons lo (max hi end))))))
 
+(defun eca-chat--find-code-spans (pos)
+  "Return the `eca-chat--code-spans' of the paragraph at POS."
+  (save-excursion
+    (let ((end (progn (goto-char pos)
+                      (markdown-end-of-text-block)
+                      (point)))
+          ;; From after POS: at the start of a paragraph, markdown goes
+          ;; to the start of the previous one.
+          (beg (progn (goto-char (min (1+ pos) (point-max)))
+                      (markdown-beginning-of-text-block)
+                      (point)))
+          spans)
+      (while (markdown-match-code end)
+        (push (match-data t) spans))
+      (list (current-buffer) beg end (vconcat (nreverse spans))
+            (match-data t)))))
+
+(defun eca-chat--code-span-index (spans pos)
+  "Return the index of the first of SPANS ending at POS or after.
+Return the number of SPANS when none does."
+  (let ((low 0)
+        (high (length spans)))
+    (while (< low high)
+      (let ((mid (/ (+ low high) 2)))
+        (if (< (nth 1 (aref spans mid)) pos)
+            (setq low (1+ mid))
+          (setq high mid))))
+    low))
+
+(defun eca-chat--inline-code-at-pos-a (orig pos &optional from)
+  "Look for the code span at POS among the ones of its paragraph.
+ORIG is `markdown-inline-code-at-pos', called with POS and FROM.  It
+scans the paragraph from its start for each emphasis candidate, which
+makes fontifying a long one grow with the square of its length (#357).
+A font-lock pass scans it once here, and then looks its spans up.
+Table rows are left to ORIG, as they don't share code spans.  FROM, the
+position to look for code spans from, is only passed on when non-nil,
+as `markdown-mode' before 2.7 takes POS only."
+  (cond
+   ((and (eq (car eca-chat--code-spans) (current-buffer))
+         (not (eca-table--table-line-at-p pos)))
+    (pcase-let ((`(,_ ,beg ,end . ,_) eca-chat--code-spans))
+      (unless (and beg (<= beg pos) (< pos end))
+        (setq eca-chat--code-spans (eca-chat--find-code-spans pos))))
+    (pcase-let* ((`(,_ ,_ ,_ ,spans ,rejected) eca-chat--code-spans)
+                 (count (length spans))
+                 (index (eca-chat--code-span-index spans pos)))
+      ;; Like ORIG, tell nothing when there is no span from FROM on.
+      (when (< (if from (eca-chat--code-span-index spans (1+ from)) 0)
+               count)
+        ;; Past the last span, ORIG goes by the last match it rejected,
+        ;; one in a code block or a comment.  Emphasis then doesn't run
+        ;; into a code block, hiding its markup there.
+        (set-match-data (if (< index count) (aref spans index) rejected))
+        (let ((group (if (eq (char-after (match-beginning 0)) ?`) 0 1)))
+          (and (<= (match-beginning group) pos)
+               (> (match-end 0) pos))))))
+   (from (funcall orig pos from))
+   (t (funcall orig pos))))
+
+(advice-add 'markdown-inline-code-at-pos :around
+            #'eca-chat--inline-code-at-pos-a)
+
 (defun eca-chat--fontify-region (beg end &optional loudly)
   "Custom `font-lock-fontify-region-function' for chat buffers.
 Walks BEG..END in `eca-no-fontify' property runs.  For each
@@ -4719,11 +4964,21 @@ fresh, un-tagged content, so on the next redisplay jit-lock asks
 this function to refontify, the property is gone and the default
 fontifier runs normally.
 
-Returns `(jit-lock-bounds BEG . END)' so jit-lock's bookkeeping
-matches the region we considered."
-  (let ((pos beg)
-        (fontify-end (min (eca-chat--fontification-history-end end)
-                          (1+ (buffer-size)))))
+Returns `(jit-lock-bounds BEG . END)' with the bounds font-lock
+extended the region to, which markdown does to whole paragraphs.
+Told only of the chunk it asked for, jit-lock would fontify a long
+paragraph again for each of its chunks, hanging Emacs (#357)."
+  (let* ((pos beg)
+         (fontify-end (min (eca-chat--fontification-history-end end)
+                           (1+ (buffer-size))))
+         (done-beg beg)
+         (done-end end)
+         (fontify (lambda (from to)
+                    (let ((eca-chat--code-spans (list (current-buffer))))
+                      (pcase (font-lock-default-fontify-region from to loudly)
+                        (`(jit-lock-bounds ,real-beg . ,real-end)
+                         (setq done-beg (min done-beg real-beg)
+                               done-end (max done-end real-end))))))))
     (while (< pos fontify-end)
       (let ((skip (get-text-property pos 'eca-no-fontify))
             (next (or (next-single-property-change
@@ -4739,12 +4994,12 @@ matches the region we considered."
                     (save-restriction
                       (narrow-to-region (car stretch) (cdr stretch))
                       (let ((font-lock-dont-widen t))
-                        (font-lock-default-fontify-region pos next loudly)))
+                        (funcall fontify pos next)))
                   ;; Match data out of the narrowing, see the docstring.
-                  (error (font-lock-default-fontify-region pos next loudly))))
-            (font-lock-default-fontify-region pos next loudly)))
-        (setq pos next))))
-  `(jit-lock-bounds ,beg . ,end))
+                  (error (funcall fontify pos next))))
+            (funcall fontify pos next)))
+        (setq pos next)))
+    `(jit-lock-bounds ,done-beg . ,done-end)))
 
 (defun eca-chat--font-lock-ensure (beg end)
   "Fontify BEG to END without shifting visible chat windows.
@@ -5159,31 +5414,19 @@ workspace ROOTS."
 
 
 (defun eca-chat--refresh-progress (chat-buffer)
-  "Refresh the progress TEXT for CHAT-BUFFER.
-No-op when the progress overlay is missing (inconsistent buffer
-state, see #283)."
+  "Refresh the progress indicator in CHAT-BUFFER, if present."
   (when (buffer-live-p chat-buffer)
-    (eca-chat--with-current-buffer chat-buffer
-      (save-excursion
-        (when-let* ((ov (eca-chat--prompt-progress-field-ov))
-                    ;; Pad the spinner to a fixed width so the line width
-                    ;; doesn't oscillate on every spinner tick (#268).
-                    (spinner (if (string-empty-p eca-chat--spinner-string)
-                                 ""
-                               (format "%-3s" eca-chat--spinner-string)))
-                    (progress (if (string-empty-p eca-chat--progress-text)
-                                  ""
-                                (concat "\n" eca-chat--progress-text))))
-          ;; Skip the delete/re-insert when nothing changed, avoiding
-          ;; redisplay churn while streaming.
-          (unless (string= (concat progress spinner)
-                           (buffer-substring-no-properties
-                            (overlay-start ov) (overlay-end ov)))
-            (goto-char (overlay-start ov))
-            (delete-region (point) (overlay-end ov))
-            (eca-chat--insert (propertize progress
-                                          'font-lock-face 'eca-chat-system-messages-face)
-                              spinner)))))))
+    (with-current-buffer chat-buffer
+      (when-let* ((ov (eca-chat--prompt-progress-field-ov)))
+        ;; Editing the buffer on every tick would clear the prompt's undo history.
+        (overlay-put ov 'before-string
+                     (unless (string-empty-p eca-chat--progress-text)
+                       (concat (propertize (concat "\n" eca-chat--progress-text)
+                                           'face 'eca-chat-system-messages-face)
+                               ;; Keep the time still as the spinner moves (#268).
+                               (format "%-3s" eca-chat--spinner-string)
+                               (when eca-chat--progress-start-time
+                                 (eca-chat--elapsed-time-string eca-chat--progress-start-time)))))))))
 
 (defun eca-chat--go-to-overlay (ov-key range-min range-max first?)
   "Navigate to overlay matching OV-KEY in RANGE-MIN..RANGE-MAX.
@@ -5692,15 +5935,29 @@ See `eca-chat-tool-call-auto-expansion-max-length'."
       (<= (or (eca-chat--expandable-content-length id) 0)
           eca-chat-tool-call-auto-expansion-max-length)))
 
+(defun eca-chat--extra-argument-rows (args handled)
+  "Return a content table row for the keys of ARGS not in HANDLED.
+Specialized tool calls list the keys they already show, so that new
+arguments are visible without a client update."
+  (when (consp args)
+    (let ((extra (cl-loop for (key value) on args by #'cddr
+                          unless (memq key handled) append (list key value))))
+      (when extra `(("Additional arguments" . ,extra))))))
+
 (defun eca-chat--tool-call-file-change-details
     (content label approval-text time status _tool-call-next-line-spacing roots &optional parent-id)
   "Update tool call UI showing file change details.
 CONTENT is the tool call content, LABEL is the label.
 Can include optional APPROVAL-TEXT and TIME.
 Append STATUS, ROOTS and optional PARENT-ID."
-  (-let* (((&plist :name name :details details :id id) content)
+  (-let* (((&plist :name name :arguments args :details details :id id) content)
           (path (eca--path-remote-to-local (plist-get details :path)))
           (diff (plist-get details :diff))
+          ;; Both native and MCP edits can supply a diff instead of raw text.
+          (handled (append '(:all_occurrences)
+                           (when path '(:path :file_path))
+                           (when diff '(:content :original_content :new_content
+                                        :old_string :new_string :match_form :new_form))))
           (view-diff-btn
            (when (and path diff)
              (eca-buttonize
@@ -5719,8 +5976,12 @@ Append STATUS, ROOTS and optional PARENT-ID."
         (concat " " view-diff-btn))
       approval-text)
      (eca-chat--tool-call-body
-      (concat "Tool: " (eca-chat--tool-call-inline-code name) "\n"
-              (eca-chat--file-change-diff path diff roots)))
+      (concat "Tool: " (eca-chat--tool-call-inline-code name)
+              (eca-chat--content-table
+               `(,@(when (plist-get args :all_occurrences)
+                     '(("All occurrences" . "yes")))
+                 ,@(eca-chat--extra-argument-rows args handled)))
+              "\n" (eca-chat--file-change-diff path diff roots)))
      nil
      parent-id)))
 
@@ -5765,6 +6026,10 @@ auto-allowed or manually approved), coloring commands accordingly."
           (raw-command (or (plist-get args :command) ""))
           (work-dir (plist-get args :working_directory))
           (background (plist-get args :background))
+          (handled (append '(:command :working_directory :background)
+                           (when (and (equal (plist-get content :name) "git")
+                                      (plist-get content :summary))
+                             '(:operation :summary))))
           (annotate? (and approval-text t))
           (show-breakdown? (or (> (length commands) 1)
                                (and annotate?
@@ -5794,6 +6059,7 @@ auto-allowed or manually approved), coloring commands accordingly."
                         (when background
                           (concat "\n" (propertize (format "background: %s" background)
                                                    'font-lock-face 'eca-chat--tool-call-table-key-face)))
+                        (eca-chat--content-table (eca-chat--extra-argument-rows args handled))
                         (when (and output-text (not (string-empty-p output-text)))
                           (concat "\n" (eca-chat--content-table `(("Output" . ,output-text))))))))
     (eca-chat--update-expandable-content
@@ -5851,10 +6117,16 @@ Can include optional APPROVAL-TEXT and TIME.
 Append STATUS symbol.  Optional PARENT-ID for nested rendering."
   (-let* ((agent-name (plist-get args :agent))
           (task (plist-get args :task))
-          (model (plist-get details :model))
-          (variant (plist-get details :variant))
+          (model (or (plist-get details :model) (plist-get args :model)))
+          (variant (or (plist-get details :variant) (plist-get args :variant)))
           (step (plist-get details :step))
           (max-steps (plist-get details :maxSteps))
+          (chat-id (plist-get details :subagentChatId))
+          ;; The server prefixes the report with a handle for the parent model.
+          (output-text (if (and output-text chat-id)
+                           (string-remove-prefix (concat "Subagent chat_id: " chat-id "\n\n")
+                                                 output-text)
+                         output-text))
           (usage-str (eca-chat--subagent-usage-str id))
           (steps-info (eca-chat--subagent-steps-info step max-steps usage-str))
           (existing-ov (eca-chat--get-expandable-content id))
@@ -5866,12 +6138,22 @@ Append STATUS symbol.  Optional PARENT-ID for nested rendering."
                                     eca-chat-mcp-tool-call-pending-approval-symbol))
                       (eca-chat--tool-call-status-symbol 'pending)
                     status))
-          (new-label (eca-chat--tool-call-label-with-status
-                      (concat (eca-chat--subagent-label label status) steps-info)
-                      status time approval-text))
           (has-children? (and existing-ov
                               (eca-chat--segments-children
-                               (overlay-get existing-ov 'eca-chat--expandable-content-segments)))))
+                               (overlay-get existing-ov 'eca-chat--expandable-content-segments))))
+          ;; Only the input chat_id distinguishes a continuation from a new chat.
+          (label (if (string-blank-p (or (plist-get args :chat_id) ""))
+                     label
+                   (let ((marker (if (or has-children? (> (or step 0) 1)
+                                         (eq (get-text-property 0 'eca-chat--tool-call-state status)
+                                             'success))
+                                     " (resumed)" " (resume)")))
+                     (if (and agent-name (string-prefix-p agent-name label))
+                         (concat agent-name marker (substring label (length agent-name)))
+                       (concat label marker)))))
+          (new-label (eca-chat--tool-call-label-with-status
+                      (concat (eca-chat--subagent-label label status) steps-info)
+                      status time approval-text)))
     (if has-children?
         ;; Block already has nested child content (subagent tool calls, reasoning,
         ;; approval prompts, etc).  Only update the label line to reflect the new
@@ -5902,6 +6184,8 @@ Append STATUS symbol.  Optional PARENT-ID for nested rendering."
         `(("Agent" . ,agent-name)
           ("Model" . ,model)
           ,@(when variant `(("Variant" . ,variant)))
+          ,@(eca-chat--extra-argument-rows
+             args '(:agent :task :activity :chat_id :model :variant))
           ,@(when task `(("Task" . ,(concat task "\n\n"))))
           ,@(when output-text `(("Output" . ,(concat "\n" output-text))))))
        nil
@@ -6141,17 +6425,17 @@ SPACING-LINE-PREFIX build the approval prompt for the tool call id."
 
 (defun eca-chat--ensure-empty-line-before (pos)
   "Insert newlines at POS so that an empty line precedes it.
-Does nothing at the beginning of the buffer or when the previous line
-is already empty.  Used to separate a user message from the previous
-answer: blocks leave an empty line after themselves but not before,
-so the prompt otherwise glues to the end of the last response (#265)."
+Does nothing at the start of the chat, after the load-older control,
+or when the previous line is already empty.  Return the position after
+the inserted newlines."
   (save-excursion
     (goto-char pos)
-    (unless (bobp)
+    (unless (or (bobp) (get-text-property (1- pos) 'eca-chat-load-older))
       (cond
        ((not (bolp)) (eca-chat--insert "\n\n"))
        ((not (save-excursion (forward-line -1) (eolp)))
-        (eca-chat--insert "\n"))))))
+        (eca-chat--insert "\n"))))
+    (point)))
 
 (defun eca-chat--action-button (face label help callback)
   "Return the LABEL action, a button in FACE, of a line of the chat.
@@ -6228,7 +6512,11 @@ starts the block, so a rollback to the message removes it too."
       ;; The label overlay is empty, so it stays at the header start.
       (goto-char start)
       (eca-chat--insert (eca-chat--user-message-header session content-id text time)
-                        "\n"))))
+                        "\n")
+      ;; Older history pages go above the current turn, maybe right at
+      ;; its header, which the marker then has to follow.
+      (unless eca-chat--insertion-point-override
+        (setq-local eca-chat--turn-header (copy-marker start t))))))
 
 (defun eca-chat--paint-user-message (ov-label)
   "Paint the user message of OV-LABEL and its header.
@@ -6350,7 +6638,8 @@ the job instead of the time it took, see
                        (eca-chat--background-job-status
                         session content (plist-get tracked :job))))
          (time (unless job-status
-                 (when-let* ((ms (plist-get content :totalTimeMs)))
+                 (when-let* ((ms (plist-get content :totalTimeMs))
+                             ((>= ms 1000)))
                    (concat " " (eca-chat--time->presentable-time ms)))))
          (status (or job-status
                      (eca-chat--tool-call-status-symbol
@@ -6437,11 +6726,10 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 (when eca-chat--steered-prompt
                   (setq-local eca-chat--steered-prompt nil)
                   (eca-chat--update-steer-area))
-                (eca-chat--ensure-empty-line-before user-msg-start)
                 (eca-chat--add-expandable-content
                  block-id
                  (propertize msg-text 'font-lock-face 'eca-chat-user-messages-face)
-                 "")
+                 "" nil nil t)
                 (when-let* ((ov (eca-chat--get-expandable-content block-id)))
                   (overlay-put ov 'eca-chat--user-message-id content-id)
                   (overlay-put ov 'eca-chat--timestamp time)
@@ -6460,15 +6748,31 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 (unless eca-chat--insertion-point-override
                   (eca-chat--ensure-prompt-visible t)))))
            ("system"
-            (eca-chat--add-text-content
-             (propertize text
-                         'font-lock-face 'eca-chat-system-messages-face
-                         'line-height 20)))
+            ;; Older servers pad notices.  A turn may end with one, so
+            ;; what follows it adds the empty line.
+            (let ((text (string-trim text "\\(?:[ \t\r]*\n\\)+" "[ \t\r\n]+")))
+              (unless (string-empty-p text)
+                (if parent-tool-call-id
+                    (eca-chat--append-expandable-paragraph
+                     parent-tool-call-id
+                     (propertize text 'font-lock-face 'eca-chat-system-messages-face))
+                  (eca-chat--ensure-empty-line-before
+                   (eca-chat--content-insertion-point))
+                  (eca-chat--add-text-content
+                   (propertize (concat text "\n")
+                               'font-lock-face 'eca-chat-system-messages-face
+                               'line-height 20))))))
            (_
             (if parent-tool-call-id
                 ;; Subagent: append assistant text to the parent tool call content
                 (eca-chat--update-expandable-content
                  parent-tool-call-id nil text t)
+              ;; Unlike blocks, a notice leaves no empty line after itself.
+              (let ((pos (eca-chat--content-insertion-point)))
+                (when (and (> pos (point-min))
+                           (eq (get-text-property (1- pos) 'font-lock-face)
+                               'eca-chat-system-messages-face))
+                  (eca-chat--add-text-content "\n")))
               (unless (eq eca-chat--last-response-copy-kind 'text)
                 (setq-local eca-chat--last-response-copy-start
                             (eca-chat--content-insertion-point)))
@@ -6481,14 +6785,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 ;; "finished" progress arm below.
                 (eca-chat--schedule-fontify)))))))
       ("url"
-       (unless parent-tool-call-id
-         (eca-chat--add-header
-          (concat "🌐 "
-                  (eca-buttonize-link
-                   eca-chat-mode-map
-                   (plist-get content :title)
-                   (lambda () (browse-url (plist-get content :url))))
-                  "\n\n"))))
+       ;; Listed once the turn finishes, see `eca-chat--insert-turn-sources'.
+       (let ((url (plist-get content :url)))
+         (unless (or parent-tool-call-id
+                     (assoc url eca-chat--turn-sources))
+           (push (cons url (plist-get content :title)) eca-chat--turn-sources))))
       ("image"
        (eca-chat--render-image-content content parent-tool-call-id))
       ("flag"
@@ -6509,13 +6810,17 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                (eca-chat--add-expandable-content
                 flag-content-id
                 (eca-chat--flag-line session flag-content-id flag-text)
-                "" nil at-point))
+                "" nil at-point t))
              (when at-point
                (eca-chat--shift-saved-positions at-point
                                                 (- (buffer-size) size))))
            (when-let* ((ov (eca-chat--get-expandable-content flag-content-id)))
              (overlay-put ov 'eca-chat--flag-text flag-text)
-             (overlay-put ov 'eca-chat--timestamp (float-time))
+             (overlay-put ov 'eca-chat--flag-after-id after-id)
+             ;; Replaying history tells us no creation time.
+             (when (and after-id (not eca-chat--insertion-point-override)
+                        (not (equal eca-chat--id (eca--session-opening-chat-id session))))
+               (overlay-put ov 'eca-chat--timestamp (float-time)))
              (eca-chat--paint-flag ov))
            (when at-point
              (eca-chat--protect-non-prompt at-point)))))
@@ -6574,6 +6879,9 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                    (pcase eca-chat-tool-call-prepare-throttle
                      ('all t)
                      ('smart (or (= current-count 0)
+                                 ;; The complete call waits for earlier ones,
+                                 ;; no update follows soon.
+                                 (equal argsText "")
                                  (= (mod current-count eca-chat-tool-call-prepare-update-interval) 0))))))
              ;; Always count and accumulate the arguments.  Appending
              ;; only conses the chunk: the arguments are joined when the
@@ -6797,19 +7105,22 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
        (unless parent-tool-call-id
          (pcase (plist-get content :state)
            ("running"
-            (setq-local eca-chat--progress-text (plist-get content :text))
+            (let ((text (or (plist-get content :text) "")))
+              (unless (equal text eca-chat--progress-text)
+                (setq eca-chat--progress-text text
+                      eca-chat--progress-start-time (current-time))))
             (unless eca-chat--spinner-timer
               (eca-chat--spinner-start
                (lambda ()
                  (eca-chat--refresh-progress chat-buffer))))
             (eca-chat--refresh-progress chat-buffer))
            ("finished"
+            (eca-chat--insert-turn-sources)
+            (eca-chat--spinner-stop)
+            (eca-chat--tool-call-elapsed-stop-all)
             (pcase eca-chat--chat-loading
               ('stopping
                ;; Stopped prompt confirmed — minimal cleanup, no trailing newline
-               (setq-local eca-chat--progress-text "")
-               (eca-chat--spinner-stop)
-               (eca-chat--tool-call-elapsed-stop-all)
                (when (timerp eca-chat--fontify-timer)
                  (cancel-timer eca-chat--fontify-timer)
                  (setq eca-chat--fontify-timer nil))
@@ -6828,10 +7139,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                (run-hooks 'eca-chat-finished-hook))
               ('t
                ;; Normal completion
-               (setq-local eca-chat--progress-text "")
-               (eca-chat--spinner-stop)
-               (eca-chat--tool-call-elapsed-stop-all)
-               (eca-chat--add-text-content "\n")
+               ;; The next prompt adds the empty line.
+               (unless (save-excursion
+                         (goto-char (eca-chat--content-insertion-point))
+                         (bolp))
+                 (eca-chat--add-text-content "\n"))
                (when (timerp eca-chat--fontify-timer)
                  (cancel-timer eca-chat--fontify-timer)
                  (setq eca-chat--fontify-timer nil))
@@ -6865,9 +7177,6 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                ;; duplicate `finished' (the case 19aa392 guarded against)
                ;; still cannot insert a second newline or re-trigger a
                ;; queued prompt.
-               (setq-local eca-chat--progress-text "")
-               (eca-chat--spinner-stop)
-               (eca-chat--tool-call-elapsed-stop-all)
                (eca-chat--refresh-progress chat-buffer)))))))
       ("usage"
        (progn
@@ -6955,50 +7264,49 @@ of the message area so older pages stack above newer ones.  Subagent
 items (those carrying :parentChatId) are routed into their parent tool
 call exactly as the streaming path does.
 
-The live-turn marker `eca-chat--last-user-message-pos' is saved and
-restored so prepending older content does not move the scope used by the
-streaming renderer; fontification and table styling are applied to the
+The live-turn positions `eca-chat--last-user-message-pos' and
+`eca-chat--last-response-copy-start' are saved, restored and shifted by
+the prepended size, so prepending older content keeps the scope used by
+the streaming renderer; fontification and table styling are applied to the
 prepended region explicitly.  Callers are expected to re-apply
 `eca-chat--protect-non-prompt' afterwards."
   (eca-chat--with-current-buffer chat-buffer
     (let* ((roots (eca--session-workspace-folders session))
            (start (eca-chat--older-content-start))
            (m (copy-marker start t))
-           (saved-last-user-pos eca-chat--last-user-message-pos))
+           (saved-last-user-pos eca-chat--last-user-message-pos)
+           (saved-copy-start eca-chat--last-response-copy-start)
+           (saved-copy-kind eca-chat--last-response-copy-kind))
       (unwind-protect
           (let ((eca-chat--insertion-point-override m)
                 (eca-chat-stream-flush-interval nil))
-            (seq-do
-             (lambda (item)
-               (let ((role (plist-get item :role))
-                     (content (plist-get item :content))
-                     (parent-chat-id (plist-get item :parentChatId))
-                     (item-chat-id (plist-get item :chatId)))
-                 (if parent-chat-id
-                     (when-let* ((tool-call-id (gethash item-chat-id eca-chat--subagent-chat-id->tool-call-id)))
-                       (eca-chat--render-content session chat-buffer role content roots tool-call-id item-chat-id))
-                   (eca-chat--render-content session chat-buffer role content roots))))
-             contents))
+            ;; The labels below are empty overlays: keep them on their blocks.
+            (eca-chat--with-overlays-pushed-past start
+              (seq-do
+               (lambda (item)
+                 (let ((role (plist-get item :role))
+                       (content (plist-get item :content))
+                       (parent-chat-id (plist-get item :parentChatId))
+                       (item-chat-id (plist-get item :chatId)))
+                   (if parent-chat-id
+                       (when-let* ((tool-call-id (gethash item-chat-id eca-chat--subagent-chat-id->tool-call-id)))
+                         (eca-chat--render-content session chat-buffer role content roots tool-call-id item-chat-id))
+                     (eca-chat--render-content session chat-buffer role content roots))))
+               contents)))
         (setq-local eca-chat--last-user-message-pos saved-last-user-pos)
-        ;; Separate the prepended block from the content below with a single
-        ;; newline: historical content has no trailing turn-end newline, so the
-        ;; last older line would otherwise glue to the first existing line.  A
-        ;; user message below keeps the empty line it is rendered with instead.
+        (setq-local eca-chat--last-response-copy-start saved-copy-start)
+        (setq-local eca-chat--last-response-copy-kind saved-copy-kind)
         (let ((pos (marker-position m)))
-          (when (and (> pos (point-min))
-                     (< pos (point-max)))
-            (cond
-             ((or (get-text-property pos 'eca-chat-user-message-header)
-                  (eq (get-text-property pos 'font-lock-face)
-                      'eca-chat-user-messages-face))
-              (eca-chat--ensure-empty-line-before pos))
-             ((and (not (eq (char-before pos) ?\n))
-                   (not (eq (char-after pos) ?\n)))
-              (save-excursion (goto-char pos) (insert "\n"))))))
+          (eca-chat--with-overlays-pushed-past pos
+            (eca-chat--ensure-empty-line-before pos)))
+        ;; The last block of the page may stack with the one below.
+        (eca-chat--expandable-restack-before (marker-position m))
         (let ((end (marker-position m)))
           (font-lock-ensure start end)
           (eca-chat--align-tables start)
           (eca-chat--beautify-tables start))
+        ;; Last, as aligning the tables moves the content below too.
+        (eca-chat--shift-saved-positions start (- (marker-position m) start))
         (set-marker m nil)))))
 
 (defun eca-chat--apply-history-meta (meta)
@@ -7013,21 +7321,25 @@ prepended region explicitly.  Callers are expected to re-apply
   "Insert or remove the clickable \"Load older messages\" control.
 Shown at the top of the buffer only when an older page is available
 \(`eca-chat--history-before-cursor' is non-nil)."
-  (let ((inhibit-read-only t))
+  (let ((inhibit-read-only t)
+        (size (buffer-size)))
     (save-excursion
       (when-let* ((region (eca-chat--load-older-control-region)))
         (delete-region (car region) (cdr region)))
       (when eca-chat--history-before-cursor
         (goto-char (point-min))
-        (let ((beg (point)))
-          (eca-chat--insert
-           (eca-buttonize
-            eca-chat-mode-map
-            (propertize "Load older messages"
-                        'font-lock-face 'eca-chat-load-more-face)
-            #'eca-chat-load-older-history)
-           "\n")
-          (put-text-property beg (point) 'eca-chat-load-older t))))))
+        ;; The first block of the chat must start after the control.
+        (eca-chat--with-overlays-pushed-past (point)
+          (let ((beg (point)))
+            (eca-chat--insert
+             (eca-buttonize
+              eca-chat-mode-map
+              (propertize "Load older messages"
+                          'font-lock-face 'eca-chat-load-more-face)
+              #'eca-chat-load-older-history)
+             "\n")
+            (put-text-property beg (point) 'eca-chat-load-older t)))))
+    (eca-chat--shift-saved-positions (point-min) (- (buffer-size) size))))
 
 (defun eca-chat-load-older-history ()
   "Load and prepend the previous (older) page of this chat's history."
@@ -7907,10 +8219,12 @@ When ACTIVE is non-nil, show the question prefix; otherwise restore normal."
 ;;;###autoload
 (defun eca-chat-add-flag ()
   "Add a named flag to the current chat.
-The flag is placed after the nearest message block at or before
-point.  Works with any message type (user, tool call, etc)."
+Place it after the nearest message block at or before point.
+A flag cannot mark another flag."
   (interactive)
   (eca-assert-session-running (eca-session))
+  (when (get-char-property (point) 'eca-chat--flag-bar)
+    (user-error "Cannot flag another flag"))
   (let ((nearest-id nil)
         (nearest-pos -1))
     (dolist (ov (overlays-in (point-min) (1+ (point))))
@@ -8457,79 +8771,223 @@ FROM-BUFFER is the buffer where the resume command started."
        session from-buffer chat-buffer)
       chat-buffer))))
 
+(defun eca-chat--open-chat-ids (session)
+  "Return the ids of the chats open in SESSION.
+The chats a restart closed, whose buffers it left, don't count."
+  (-keep (lambda (entry)
+           (let ((buffer (cdr entry)))
+             (when (and (buffer-live-p buffer)
+                        (not (buffer-local-value 'eca-chat--closed buffer)))
+               (car entry))))
+         (eca--session-chats session)))
+
+(defun eca-chat--resumable-chats (session chats)
+  "Return the CHATS of a chat/list response SESSION can resume.
+Leaves out the chats open in SESSION, the current one included, and
+those the server can't open: legacy rows that predate chat ids come
+without one, which `chat/open' doesn't find."
+  (let ((open-ids (eca-chat--open-chat-ids session)))
+    (seq-filter (lambda (chat)
+                  (let ((id (plist-get chat :id)))
+                    (and id (not (member id open-ids)))))
+                chats)))
+
+(defun eca-chat--resume-title (chat)
+  "Return the title of CHAT, a chat/list entry, or \"Untitled\"."
+  (let ((title (plist-get chat :title)))
+    (if (and (stringp title) (not (string-blank-p title)))
+        title
+      "Untitled")))
+
+(defun eca-chat--resume-labels (chats)
+  "Return the labels of CHATS, chat/list entries, in the resume picker.
+Their titles, as completion candidates must be unique, those shared
+by several chats followed by the date the chat started, or was last
+active, and by a number if that's not enough."
+  (let ((title-counts (make-hash-table :test 'equal))
+        (used (make-hash-table :test 'equal)))
+    (dolist (chat chats)
+      (cl-incf (gethash (eca-chat--resume-title chat) title-counts 0)))
+    (mapcar
+     (lambda (chat)
+       (let* ((title (eca-chat--resume-title chat))
+              (ms (or (plist-get chat :createdAt) (plist-get chat :updatedAt)))
+              (base (if (and ms (> (gethash title title-counts) 1))
+                        (format "%s (%s)" title
+                                (format-time-string "%Y-%m-%d %H:%M"
+                                                    (/ ms 1000.0)))
+                      title))
+              (label base)
+              (n 1))
+         (while (gethash label used)
+           (setq n (1+ n)
+                 label (format "%s (%d)" base n)))
+         (puthash label t used)
+         label))
+     chats)))
+
+(defun eca-chat--resume-cells (chat)
+  "Return the cells telling about CHAT, a chat/list entry, when resuming.
+In the columns of `eca-chat--resume-columns': when it was last active,
+its prompts, or its messages for servers not telling them, its agent,
+its model and its notes: whether it runs, whether it's an inline chat
+and its flags.  Each cell is a string, or nil when CHAT lacks it."
+  (let* ((time (eca-chat--relative-time
+                (or (plist-get chat :updatedAt) (plist-get chat :createdAt))))
+         (prompts (plist-get chat :userMessageCount))
+         (messages (plist-get chat :messageCount))
+         (count (cond
+                 (prompts (format "%d prompt%s" prompts
+                                  (if (= prompts 1) "" "s")))
+                 (messages (format "%d message%s" messages
+                                   (if (= messages 1) "" "s")))))
+         (flags (seq-filter #'stringp (append (plist-get chat :flags) nil)))
+         (notes (delq nil
+                      (list
+                       (when (member (plist-get chat :status)
+                                     '("running" "stopping"))
+                         (propertize "running" 'face 'warning))
+                       (when (equal (plist-get chat :kind) "inline")
+                         (propertize "inline" 'face 'shadow))
+                       (when flags
+                         (propertize (concat "⚑ " (string-join flags ", "))
+                                     'face 'eca-chat-flag-face))))))
+    (list (when time (propertize time 'face 'shadow))
+          (when count (propertize count 'face 'shadow))
+          (when-let* ((agent (plist-get chat :agent)))
+            (propertize agent 'face 'shadow))
+          (when-let* ((model (plist-get chat :model)))
+            (propertize model 'face 'shadow))
+          (when notes (string-join notes " ")))))
+
+(defconst eca-chat--resume-columns '(right right left left left)
+  "Alignment of the columns of the chats in the resume picker.
+See `eca-chat--resume-cells'.")
+
+(defconst eca-chat--resume-label-max-width 50
+  "Widest label the columns of the resume picker line up after.
+Longer labels push their own columns further, not those of all
+chats.")
+
+(defun eca-chat--resume-pad (text width align)
+  "Return TEXT padded with spaces to WIDTH columns, aligned to ALIGN.
+ALIGN is `left' or `right'."
+  (let ((padding (make-string (max 0 (- width (string-width text))) ?\s)))
+    (if (eq align 'right)
+        (concat padding text)
+      (concat text padding))))
+
+(defun eca-chat--resume-rows (chats)
+  "Return the rows of the resume picker for CHATS, chat/list entries.
+Each row is (LABEL ANNOTATION CHAT), in the order of CHATS: LABEL is
+the completion candidate, see `eca-chat--resume-labels', and
+ANNOTATION tells about the chat in columns lined up across chats,
+those no chat fills left out, see `eca-chat--resume-cells'."
+  (when chats
+    (let* ((labels (eca-chat--resume-labels chats))
+           (rows (mapcar #'eca-chat--resume-cells chats))
+           (label-width (min eca-chat--resume-label-max-width
+                             (apply #'max (mapcar #'string-width labels))))
+           (widths (apply #'cl-mapcar
+                          (lambda (&rest cells)
+                            (apply #'max (mapcar (lambda (cell)
+                                                   (string-width (or cell "")))
+                                                 cells)))
+                          rows)))
+      (cl-mapcar
+       (lambda (label cells chat)
+         (let ((columns (delq nil
+                              (cl-mapcar
+                               (lambda (cell width align)
+                                 (unless (zerop width)
+                                   (eca-chat--resume-pad (or cell "")
+                                                         width align)))
+                               cells widths eca-chat--resume-columns))))
+           (list label
+                 (string-trim-right
+                  (concat (make-string (max 2 (- (+ label-width 2)
+                                                 (string-width label)))
+                                       ?\s)
+                          (string-join columns "  ")))
+                 chat)))
+       labels rows chats))))
+
+(defun eca-chat--read-chat-to-resume (chats &optional initial-input)
+  "Ask which of CHATS, chat/list entries, to resume and return it.
+They're offered in their order, the first one being the default.
+INITIAL-INPUT, when non-nil, is the text the minibuffer starts with,
+filtering them.  Return nil when nothing was picked."
+  (let* ((rows (eca-chat--resume-rows chats))
+         (labels (mapcar #'car rows))
+         (table (lambda (string pred action)
+                  (if (eq action 'metadata)
+                      `(metadata
+                        (display-sort-function . identity)
+                        (cycle-sort-function . identity)
+                        (annotation-function
+                         . ,(lambda (label) (nth 1 (assoc label rows)))))
+                    (complete-with-action action labels string pred))))
+         ;; Bound to t when RET actions a button, like the resume link,
+         ;; which would let the minibuffer prompt be edited.
+         (inhibit-read-only nil)
+         (choice (completing-read "Resume chat: " table nil t
+                                  initial-input nil (car labels))))
+    (nth 2 (assoc choice rows))))
+
+(defun eca-chat--resume-chat (session chat-id from-buffer)
+  "Open CHAT-ID, a chat SESSION's server keeps, in a new chat buffer.
+FROM-BUFFER is the buffer where resuming started: a new chat still
+showing the welcome message there is closed once the chat opens, see
+`eca-chat--handle-open-response'."
+  (eca-chat--begin-opening session chat-id)
+  (condition-case err
+      (eca-api-request-async
+       session
+       :method "chat/open"
+       :params (append (list :chatId chat-id)
+                       (when eca-chat-history-page-size
+                         (list :limit eca-chat-history-page-size)))
+       :success-callback
+       (lambda (open-res)
+         (eca-chat--handle-open-response
+          session from-buffer chat-id open-res))
+       :error-callback
+       (lambda (request-err)
+         (eca-chat--finish-opening session chat-id)
+         (user-error "Failed to resume: %s" request-err)))
+    (error
+     (eca-chat--finish-opening session chat-id)
+     (signal (car err) (cdr err)))))
+
 ;;;###autoload
-(defun eca-chat-resume ()
-  "Select and resume a previous ECA session."
+(defun eca-chat-resume (&optional query)
+  "Pick a previous chat of the session and resume it in a new chat.
+Offers the chats the server keeps that aren't open, the most recently
+active first, with when each was last active, its prompts, agent and
+model, and its flags, see `eca-chat--resume-cells'.  QUERY, the text
+typed after /resume, filters them, and \"latest\" resumes the first
+one without asking.  A new chat still showing the welcome message,
+where this started, closes once the chat is resumed."
   (interactive)
-  (let* ((session (eca-session))
-         (from-buf (current-buffer)))
+  (let ((session (eca-session))
+        (from-buffer (current-buffer)))
     (eca-assert-session-running session)
-    (let* ((res (eca-api-request-sync session :method "chat/list"))
-           ;; Drop entries the server can't actually re-open: nil ids show up
-           ;; for legacy DB rows that pre-date the per-chat `:id` field, and
-           ;; picking them would silently no-op because `chat/open' returns
-           ;; a false `found' or legacy `found?' field.
-           (chats (cl-remove-if-not (lambda (c) (plist-get c :id))
-                                    (append (plist-get res :chats) nil))))
-      (if (null chats)
-          (message "No previous sessions to resume.")
-        (let* ((id-by-label  (make-hash-table :test 'equal))
-               (ann-by-label (make-hash-table :test 'equal))
-               (labels       nil))
-          (seq-do
-           (lambda (chat)
-             (let* ((id    (plist-get chat :id))
-                    (title (or (plist-get chat :title) "Untitled"))
-                    (model (plist-get chat :model))
-                    (count (plist-get chat :messageCount))
-                    (upd   (plist-get chat :updatedAt))
-                    (label (if (gethash title id-by-label)
-                               (concat title " (" id ")")
-                             title))
-                    (ann   (concat
-                            (when model
-                              (propertize (concat "  " model) 'face 'shadow))
-                            (when count
-                              (propertize (format "  %d msgs" count) 'face 'shadow))
-                            (when-let* ((rel (eca-chat--relative-time upd)))
-                              (propertize (concat "  " rel)
-                                          'face 'eca-chat-elapsed-time-face)))))
-               (puthash label id id-by-label)
-               (puthash label ann ann-by-label)
-               (push label labels)))
-           chats)
-          (setq labels (nreverse labels))
-          (when-let* ((chosen (completing-read
-                               "Resume session: "
-                               (lambda (string pred action)
-                                 (if (eq action 'metadata)
-                                     `(metadata
-                                       (display-sort-function . ,#'identity)
-                                       (annotation-function
-                                        . ,(lambda (candidate)
-                                             (gethash candidate ann-by-label))))
-                                   (complete-with-action action labels string pred)))
-                               nil t))
-                      (chat-id (gethash chosen id-by-label)))
-            (eca-chat--begin-opening session chat-id)
-            (condition-case err
-                (eca-api-request-async
-                 session
-                 :method "chat/open"
-                 :params (append (list :chatId chat-id)
-                                 (when eca-chat-history-page-size
-                                   (list :limit eca-chat-history-page-size)))
-                 :success-callback
-                 (lambda (open-res)
-                   (eca-chat--handle-open-response
-                    session from-buf chat-id open-res))
-                 :error-callback
-                 (lambda (request-err)
-                   (eca-chat--finish-opening session chat-id)
-                   (user-error "Failed to resume: %s" request-err)))
-              (error
-               (eca-chat--finish-opening session chat-id)
-               (signal (car err) (cdr err))))))))))
+    (let* ((listed (append (plist-get (eca-api-request-sync
+                                       session :method "chat/list")
+                                      :chats)
+                           nil))
+           (chats (eca-chat--resumable-chats session listed)))
+      (cond
+       ((null listed)
+        (message "No previous chats to resume."))
+       ((null chats)
+        (message "No previous chats to resume: they're all open."))
+       ((and query (string= (downcase query) "latest"))
+        (eca-chat--resume-chat session (plist-get (car chats) :id)
+                               from-buffer))
+       ((when-let* ((chat (eca-chat--read-chat-to-resume chats query)))
+          (eca-chat--resume-chat session (plist-get chat :id)
+                                 from-buffer)))))))
 
 ;;; Reopening chats after a restart
 
@@ -8947,25 +9405,6 @@ Resteps empty list if session is not running or buffer is not available."
                     messages))))
         messages))))
 
-(defun eca-chat--get-flags (&optional buffer)
-  "Extract all flags from the chat BUFFER.
-If BUFFER is nil, use the last chat buffer from current session.
-Returns a list of plists ordered newest to oldest."
-  (when-let* ((session (eca-session))
-              (chat-buffer (or buffer (eca-chat--get-last-buffer session)))
-              ((buffer-live-p chat-buffer)))
-    (with-current-buffer chat-buffer
-      (let ((flags '()))
-        (dolist (ov (overlays-in (point-min) (point-max)))
-          (when-let* ((flag-text (overlay-get ov 'eca-chat--flag-text))
-                      (start (overlay-start ov)))
-            (push (list :text (concat "🚩️️ " flag-text)
-                        :start start
-                        :timestamp (or (overlay-get ov 'eca-chat--timestamp)
-                                       (float-time)))
-                  flags)))
-        flags))))
-
 (defun eca-chat--select-message-from-completion (prompt)
   "Show completion with user messages using PROMPT.
 Resteps selected message plist or nil if no messages or cancelled."
@@ -8981,34 +9420,6 @@ Resteps selected message plist or nil if no messages or cancelled."
                                (complete-with-action action (hash-table-keys table) string pred)))
                            nil t)))
         (gethash choice table)))))
-
-;;;###autoload
-(defun eca-chat-timeline ()
-  "Navigate to a user message or flag via completion."
-  (interactive)
-  (let* ((messages (or (eca-chat--get-user-messages) '()))
-         (flags (or (eca-chat--get-flags) '()))
-         (all-entries (append messages flags)))
-    (if (null all-entries)
-        (message "No user messages or flags found")
-      (let ((table (make-hash-table :test 'equal)))
-        (dolist (entry (sort all-entries
-                             (lambda (a b) (< (plist-get a :start) (plist-get b :start)))))
-          (puthash (eca-chat--format-message-for-completion entry) entry table))
-        (when-let* ((choice (completing-read
-                             "Timeline: "
-                             (lambda (string pred action)
-                               (if (eq action 'metadata)
-                                   `(metadata (display-sort-function . identity))
-                                 (complete-with-action action (hash-table-keys table) string pred)))
-                             nil t))
-                    (selected (gethash choice table))
-                    (pos (plist-get selected :start))
-                    (chat-buffer (eca-chat--get-last-buffer (eca-session))))
-          (eca-chat--display-buffer chat-buffer)
-          (with-current-buffer chat-buffer
-            (goto-char pos)
-            (recenter)))))))
 
 ;;;###autoload
 (defun eca-chat-clear-prompt ()

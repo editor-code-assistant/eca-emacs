@@ -35,7 +35,6 @@
     (spy-on 'eca-api-notify)
     (spy-on 'eca-process-stop)
     (spy-on 'eca-chat-exit)
-    (spy-on 'eca-settings-exit)
     (spy-on 'eca--emacs-errors-exit)
     (spy-on 'eca-delete-session))
 

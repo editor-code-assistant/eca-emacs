@@ -18,8 +18,6 @@
 (require 'eca-util)
 (require 'eca-settings)
 
-(declare-function eca "eca" (&optional arg))
-
 ;; Paths
 
 (defun eca-config--home-directory ()
@@ -130,8 +128,6 @@ SESSION is the current ECA session.  PATH is the config file."
       (eca-config--json-mode)
       ;; After the major mode, which kills buffer-local hooks.
       (add-hook 'before-save-hook #'eca-config--ensure-directory nil t)
-      (local-set-key (kbd "C-c C-,") (lambda () (interactive) (eca)))
-      (local-set-key (kbd "C-c .") #'eca-transient-menu)
       (set-buffer-modified-p nil)
       (setq-local mode-line-buffer-identification
                   (list (propertize (abbreviate-file-name abs-path)
@@ -142,9 +138,23 @@ SESSION is the current ECA session.  PATH is the config file."
 ;; Create functions
 
 (defun eca-config--create-global-buffer (session)
-  "Create the Global Config settings tab buffer for SESSION."
-  (eca-config--create-buffer "global-config" session
-                             (eca-config--global-path session)))
+  "Open Global Config for SESSION, reusing its draft after a restart."
+  (let* ((path (expand-file-name (eca-config--global-path session)))
+         (workspace (eca-settings--workspace session))
+         (draft (and workspace
+                     (cl-find-if
+                      (lambda (buf)
+                        (and (equal (buffer-file-name buf) path)
+                             (buffer-modified-p buf)
+                             (equal (buffer-local-value 'eca-settings--draft-workspace buf)
+                                    workspace)))
+                      (buffer-list)))))
+    (if (not draft)
+        (eca-config--create-buffer "global-config" session path)
+      (with-current-buffer draft
+        (rename-buffer (eca-settings--buffer-name "global-config" session))
+        (eca-settings--set-owner session))
+      draft)))
 
 ;; Refresh
 
@@ -156,9 +166,6 @@ SESSION is the current ECA session.  PATH is the config file."
         (revert-buffer t t t)
         (eca-config--json-mode)
         (add-hook 'before-save-hook #'eca-config--ensure-directory nil t)
-        (local-set-key (kbd "C-c C-,")
-                       (lambda () (interactive) (eca)))
-        (local-set-key (kbd "C-c .") #'eca-transient-menu)
         (eca-settings--setup-tab-line tab-key session)))))
 
 ;; Registration

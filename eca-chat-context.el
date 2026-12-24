@@ -953,10 +953,28 @@ already-added filter always runs against the live context list."
               'eca-chat-completion-item file
               'face 'eca-chat-context-file-face))
 
+(defconst eca-chat--resume-command-description
+  (concat "Pick a previous chat to resume; 'latest' resumes the last one, "
+          "other text filters the chats")
+  "Description of the /resume command, which the client runs itself.")
+
+(defun eca-chat--client-command-item (command)
+  "Return the server's COMMAND as the client runs it.
+The client runs /resume itself, see `eca-chat--run-client-command', so
+it's offered without the server's arguments, which completing it would
+ask for, and with the client's description."
+  (if (equal (plist-get command :name) "resume")
+      (let ((command (copy-sequence command)))
+        (setq command (plist-put command :description
+                                 eca-chat--resume-command-description))
+        (plist-put command :arguments []))
+    command))
+
 (defun eca-chat--command-to-completion (command)
   "Convert COMMAND to a completion item."
-  (propertize (plist-get command :name)
-              'eca-chat-completion-item command))
+  (let ((command (eca-chat--client-command-item command)))
+    (propertize (plist-get command :name)
+                'eca-chat-completion-item command)))
 
 ;;;; Eldoc function
 

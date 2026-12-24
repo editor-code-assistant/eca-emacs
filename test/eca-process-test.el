@@ -370,6 +370,18 @@ For the commands of `eca-process-test--unzip-script'."
             (expect (f-read (eca-process--server-path (car case)))
                     :to-equal "new")))))))
 
+(describe "eca-process--make-filter"
+  (it "delivers a batch in order wherever the read splits, even within UTF-8"
+    (let* ((messages '((:id 1) (:id 2 :text "café") (:id 3)))
+           (bytes (encode-coding-string (mapconcat #'eca-api--make-message messages "")
+                                        'utf-8-unix)))
+      (dotimes (split (length bytes))
+        (let* (received
+               (filter (eca-process--make-filter (lambda (msg) (push msg received)))))
+          (funcall filter nil (substring bytes 0 split))
+          (funcall filter nil (substring bytes split))
+          (expect (nreverse received) :to-equal messages))))))
+
 (describe "eca-process-start"
   (before-each
     (spy-on 'eca-process--schedule-cleanup))
