@@ -187,31 +187,34 @@ to nil to keep the whole chat buffer writable."
   :type 'string
   :group 'eca)
 
+(defcustom eca-chat-show-tool-call-status-symbols nil
+  "Show status symbols alongside tool call bars and in background job buttons.
+By default, ordinary tool calls show only the loading symbol unless
+`eca-chat-expandable-block-arrows' is non-nil.  Changes take effect
+when a label is drawn or updated."
+  :type 'boolean
+  :group 'eca)
+
 (defcustom eca-chat-mcp-tool-call-loading-symbol "⏳"
-  "The string used in eca chat buffer for mcp tool calls while loading."
+  "Symbol for tool calls that are loading or running."
   :type 'string
   :group 'eca)
 
 (defcustom eca-chat-mcp-tool-call-pending-approval-symbol "🚧"
-  "The string used in eca chat buffer for mcp tool calls waiting for approval.
-Only shown with `eca-chat-expandable-block-arrows': the bar of the
-block tells it otherwise."
+  "Symbol for tool calls waiting for approval.
+See `eca-chat-show-tool-call-status-symbols'."
   :type 'string
   :group 'eca)
 
 (defcustom eca-chat-mcp-tool-call-error-symbol "✕"
-  "The string used in eca chat buffer for mcp tool calls when error.
-Shown with `eca-chat-tool-call-error-face', and only with
-`eca-chat-expandable-block-arrows': the bar of the block tells it
-otherwise."
+  "Symbol for failed or rejected tool calls, in `eca-chat-tool-call-error-face'.
+See `eca-chat-show-tool-call-status-symbols'."
   :type 'string
   :group 'eca)
 
 (defcustom eca-chat-mcp-tool-call-success-symbol "✔"
-  "The string used in eca chat buffer for mcp tool calls when success.
-Shown with `eca-chat-tool-call-success-face', and only with
-`eca-chat-expandable-block-arrows': the bar of the block tells it
-otherwise."
+  "Symbol for successful tool calls, in `eca-chat-tool-call-success-face'.
+See `eca-chat-show-tool-call-status-symbols'."
   :type 'string
   :group 'eca)
 
@@ -1784,8 +1787,14 @@ whose tool call looks like any failed one."
                                   "failed"))
                       ("killed" "killed")))
            (duration (and job (eca-chat--background-job-duration job)))
+           (symbol (when eca-chat-show-tool-call-status-symbols
+                     (pcase status
+                       ("running" eca-chat-mcp-tool-call-loading-symbol)
+                       ("completed" eca-chat-mcp-tool-call-success-symbol)
+                       ("failed" eca-chat-mcp-tool-call-error-symbol))))
            (text (propertize
-                  (concat (truncate-string-to-width
+                  (concat (when symbol (concat symbol " "))
+                          (truncate-string-to-width
                            name eca-chat--background-job-name-max-width nil nil "…")
                           (when (or outcome duration) "  ")
                           outcome
@@ -5363,12 +5372,12 @@ It tells the block the face of its bar, see
 
 (defun eca-chat--tool-call-label-with-status (head status &rest tail)
   "Return the label of a tool call: HEAD, its STATUS, then TAIL strings.
-STATUS is from `eca-chat--tool-call-status-symbol'.  The bar of the
-block already tells a tool call succeeded, failed or waits for
-approval, so the symbol of these states is left out, unless
-`eca-chat-expandable-block-arrows'.  HEAD then gives the bar its color
-instead, unless it already does, like the label of a subagent."
+With bars, omit the success, error and approval symbols unless
+`eca-chat-show-tool-call-status-symbols' is non-nil.  When omitted,
+transfer the bar color to HEAD unless it already has one, as for
+subagents."
   (if (and (not eca-chat-expandable-block-arrows)
+           (not eca-chat-show-tool-call-status-symbols)
            (stringp status)
            (memq (get-text-property 0 'eca-chat--tool-call-state status)
                  '(success error pending)))

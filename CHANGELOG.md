@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Set `eca-chat-show-tool-call-status-symbols` to show status symbols alongside colored tool call bars and in background job buttons.
 - Show how long the current chat status has been displayed. The spinner keeps ticking while you work in another buffer without clearing prompt undo history. Tool calls that ran for less than a second no longer show `0s`.
 - Bugfix: bursts of messages from the server could freeze Emacs for seconds. The process filter no longer copies the rest of the batch for each message it reads.
 - Bugfix: streaming into a long chat and typing in its prompt slowed Emacs down more and more. #333 For each chunk and each character, markdown looked back for an unclosed code fence through the text properties of the whole history, to the beginning of the buffer. It now looks back only to the user message that starts the turn, as a fence never spans one, so the cost no longer grows with the history. A fence left open in a turn, e.g. by stopping an answer in the middle of a code block, also no longer pairs with a fence of a later turn, which showed the text between them as code.
