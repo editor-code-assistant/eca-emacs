@@ -7059,8 +7059,7 @@ bound to FONTIFY-MARKDOWN."
 
 (defun eca-chat-test--status-symbol-face (content symbol)
   "Render tool call CONTENT and return the face of SYMBOL in its label.
-Return `:missing' when its label line has no SYMBOL.  The success
-and error symbols only show with `eca-chat-expandable-block-arrows'."
+Return `:missing' when its label line has no SYMBOL.  Use arrows."
   (let ((buf (eca-chat-test--make-render-buffer))
         (eca-chat-shrink-called-tools nil)
         (eca-chat-expandable-block-arrows t))
@@ -7264,6 +7263,23 @@ PROPS override the ones of `eca-chat-test--tool-call-content'."
   "Properties making a test tool call a subagent.")
 
 (describe "expandable block bars"
+
+  (it "shows the configured symbols alongside the bar when requested"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session))
+          (eca-chat-show-tool-call-status-symbols t)
+          (eca-chat-mcp-tool-call-pending-approval-symbol "ASK")
+          (eca-chat-mcp-tool-call-success-symbol "OK"))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-tool-call session buf "toolCallRun" "t1"
+                                             :summary "Read" :manualApproval t)
+            (expect (eca-chat-test--label-line "t1") :to-equal "Read ASK")
+            (eca-chat-test--render-tool-call session buf "toolCalled" "t1" :summary "Read")
+            (expect (eca-chat-test--label-line "t1") :to-equal "Read OK")
+            (expect (eca-chat-test--bar-face (eca-chat-test--label-prefix "t1"))
+                    :to-be 'eca-chat-tool-call-success-face))
+        (kill-buffer buf))))
 
   (it "runs along the label and the content of a block"
     (let ((buf (eca-chat-test--make-render-buffer))
@@ -8112,6 +8128,17 @@ and its running jobs have run `eca-chat-test--job-elapsed' seconds,
        (kill-buffer buf))))
 
 (describe "background job tool calls"
+
+  (it "shows the job's symbol instead of the launch result when requested"
+    (eca-chat-test--with-job-chat
+      (let ((eca-chat-show-tool-call-status-symbols t)
+            (eca-chat-mcp-tool-call-loading-symbol "RUN")
+            (eca-chat-mcp-tool-call-error-symbol "FAIL"))
+        (setf (eca--session-jobs session) (list (eca-chat-test--job "running")))
+        (eca-chat-test--render-assistant session buf (eca-chat-test--background-tool-call))
+        (expect (eca-chat-test--label-line "bg-1") :to-match "RUN dev-server")
+        (eca-chat-test--tell-jobs session (eca-chat-test--job "failed" :exitCode 1))
+        (expect (eca-chat-test--label-line "bg-1") :to-match "FAIL dev-server  exit 1"))))
 
   (it "tell a running job in a button, with how long it has run"
     (eca-chat-test--with-job-chat

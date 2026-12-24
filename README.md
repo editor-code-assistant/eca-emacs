@@ -218,10 +218,11 @@ Chat
 - `eca-chat-expandable-block-tint`: Percentage of the color of their bar in the background of expanded blocks, their label included, from their bar on (default `7`); failed tool calls take `eca-chat-expandable-block-error-tint` (default `12`), and user messages, their header included, `eca-chat-user-message-tint` of `eca-chat-user-message-bar-face` (default `10`). `0` leaves them on the default background.
 - `eca-chat-expandable-block-open-symbol`: Symbol used for expandable blocks in open state, with `eca-chat-expandable-block-arrows`.
 - `eca-chat-expandable-block-close-symbol`: Symbol used for expandable blocks in closed state, with `eca-chat-expandable-block-arrows`.
-- `eca-chat-mcp-tool-call-loading-symbol`: Symbol used for MCP tool calls while loading.
-- `eca-chat-mcp-tool-call-pending-approval-symbol`: Symbol used for MCP tool calls waiting for approval (default `🚧`), with `eca-chat-expandable-block-arrows` only: the bar tells it otherwise.
-- `eca-chat-mcp-tool-call-error-symbol`: Symbol used for MCP tool calls when they fail or are rejected (default `✕`), shown with `eca-chat-tool-call-error-face`, with `eca-chat-expandable-block-arrows` only: the bar tells it otherwise.
-- `eca-chat-mcp-tool-call-success-symbol`: Symbol used for MCP tool calls when they succeed (default `✔`), shown with `eca-chat-tool-call-success-face`, with `eca-chat-expandable-block-arrows` only: the bar tells it otherwise.
+- `eca-chat-show-tool-call-status-symbols`: Show status symbols alongside colored bars and in background job buttons (default `nil`). Changes apply when a label is drawn or updated. When `eca-chat-expandable-block-arrows` is enabled, ordinary tool calls show status symbols regardless of this setting.
+- `eca-chat-mcp-tool-call-loading-symbol`: Symbol for loading or running tools (default `⏳`).
+- `eca-chat-mcp-tool-call-pending-approval-symbol`: Symbol for tools waiting for approval (default `🚧`).
+- `eca-chat-mcp-tool-call-error-symbol`: Symbol for failed or rejected tools (default `✕`), shown with `eca-chat-tool-call-error-face`.
+- `eca-chat-mcp-tool-call-success-symbol`: Symbol for successful tools (default `✔`), shown with `eca-chat-tool-call-success-face`.
 - `eca-chat-expand-pending-approval-tools`: Whether to auto-expand tool calls that are pending approval.
 - `eca-chat-shrink-called-tools`: Whether to auto-shrink tool calls after they have been executed.
 - `eca-chat-tab-line`: Whether to show a tab line with chat tabs at the top of each chat window (default `t`). Each tab shows the chat status (pending approval, loading) and title.
