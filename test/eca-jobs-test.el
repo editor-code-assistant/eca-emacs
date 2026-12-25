@@ -212,6 +212,23 @@
 
 ;; refresh timer
 
+(describe "eca-jobs--handle-jobs-updated"
+  (it "updates only the notifying session's timer"
+    (let ((a (make-eca--session :id 101))
+          (b (make-eca--session :id 102))
+          (running (list :jobs (list (eca-jobs-test--running-job)))))
+      (spy-on 'eca-api-request-async)
+      (unwind-protect
+          (let ((first (eca-jobs--create-settings-buffer a))
+                (second (eca-jobs--create-settings-buffer b)))
+            (eca-jobs--handle-jobs-updated a running)
+            (expect (buffer-local-value 'eca-jobs--refresh-timer first) :to-be-truthy)
+            (expect (buffer-local-value 'eca-jobs--refresh-timer second) :to-be nil)
+            (eca-jobs--handle-jobs-updated b '(:jobs nil))
+            (expect (buffer-local-value 'eca-jobs--refresh-timer first) :to-be-truthy))
+        (eca-settings-exit a)
+        (eca-settings-exit b)))))
+
 (describe "eca-jobs--ensure-timer"
   (it "skips the refreshes run during redisplay (#335)"
     (let ((session (eca-jobs-test--make-session

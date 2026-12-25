@@ -182,5 +182,92 @@ FN gets the buffer, its session and the path of the file."
          (expect (memq eca-settings-tabs-map (current-active-maps))
                  :to-be-truthy))))))
 
+(describe "Settings with Global Config"
+  (it "keeps an edited config for the next visit, even without the tab line"
+    (let ((eca-settings-tab-line nil)
+          (eca-settings-display-params '((display-buffer-same-window))))
+      (eca-config-test--call-with-buffer
+       (lambda (buffer session path)
+         (spy-on 'eca-session :and-return-value session)
+         (save-window-excursion
+           (eca-settings "global-config")
+           (expect (key-binding (kbd "q")) :to-be #'self-insert-command)
+           (insert "draft")
+           (execute-kbd-macro (kbd "C-c C-,"))
+           (expect (get-buffer-window buffer) :to-be nil)
+           (expect (file-exists-p path) :to-be nil)
+           (eca-settings "global-config")
+           (expect (current-buffer) :to-be buffer)
+           (expect (buffer-string) :to-match "draft")
+           (expect (buffer-modified-p) :to-be-truthy))))))
+
+  (it "protects a draft even when quitting normally kills the buffer"
+    (eca-config-test--call-with-buffer
+     (lambda (buffer session path)
+       (spy-on 'eca-session :and-return-value session)
+       (save-window-excursion
+         (eca-settings "global-config")
+         (insert "draft")
+         (cl-progv '(quit-window-kill-buffer) '(t) (eca-settings-close))
+         (expect (current-buffer) :to-be (window-buffer))
+         (expect (buffer-live-p buffer) :to-be-truthy)
+         (eca-settings-exit session)
+         (expect (buffer-modified-p buffer) :to-be-truthy)
+         (expect (file-exists-p path) :to-be nil)))))
+
+  (it "keeps a draft when closing an inactive panel with a local kill option"
+    (eca-config-test--call-with-buffer
+     (lambda (buffer session _path)
+       (spy-on 'eca-session :and-return-value session)
+       (save-window-excursion
+         (let ((editor (selected-window)))
+           (eca-settings "global-config")
+           (insert "draft")
+           (setq-local quit-window-kill-buffer t)
+           (let ((panel (selected-window)))
+             (select-window editor)
+             (eca-settings-close `(mouse-1 (,panel tab-line (0 . 0) 0)))
+             (expect (buffer-live-p buffer) :to-be-truthy)
+             (expect (buffer-modified-p buffer) :to-be-truthy)
+             (expect (get-buffer-window buffer) :to-be nil)))))))
+
+  (it "recovers only a detached draft when the same workspace restarts"
+    (eca-config-test--call-with-buffer
+     (lambda (buffer session path)
+       (let ((replacement (make-eca--session
+                           :id 2 :global-config-path path
+                           :workspace-folders (eca--session-workspace-folders session))))
+         (unwind-protect
+             (progn
+               (with-current-buffer buffer (insert "draft"))
+               (expect (eca-settings--get-or-create-tab-buffer "global-config" replacement)
+                       :not :to-be buffer)
+               (eca-settings-exit replacement)
+               ;; Explicit shutdown and the process sentinel can both run cleanup.
+               (eca-settings-exit session)
+               (eca-settings-exit session)
+               (let ((other (make-eca--session :id 3 :global-config-path path
+                                               :workspace-folders '("/other"))))
+                 (unwind-protect
+                     (expect (eca-settings--get-or-create-tab-buffer "global-config" other)
+                             :not :to-be buffer)
+                   (eca-settings-exit other)))
+               (expect (eca-settings--get-or-create-tab-buffer "global-config" replacement)
+                       :to-be buffer)
+               (with-current-buffer buffer
+                 (expect (buffer-string) :to-match "draft")
+                 (expect (buffer-modified-p) :to-be-truthy)
+                 (expect eca-settings--owner :to-be replacement)
+                 (expect eca--session-id-cache :to-equal 2)))
+           (eca-settings-exit replacement))))))
+
+  (it "does not install panel keys in unrelated JSON buffers"
+    (eca-config-test--call-with-buffer
+     (lambda (buffer _session _path)
+       (with-temp-buffer
+         (funcall (buffer-local-value 'major-mode buffer))
+         (expect (key-binding (kbd "C-c .")) :not :to-be #'eca-transient-menu)
+         (expect (key-binding (kbd "C-c C-,")) :not :to-be #'eca-settings-close))))))
+
 (provide 'eca-config-test)
 ;;; eca-config-test.el ends here

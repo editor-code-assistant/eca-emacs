@@ -23,6 +23,7 @@
 ;; Forward declarations for eca-chat.el core
 (declare-function eca-chat--insert "eca-chat")
 (declare-function eca-chat--content-insertion-point "eca-chat")
+(declare-function eca-chat--ensure-empty-line-before "eca-chat")
 (declare-function eca-chat--add-text-content "eca-chat")
 (declare-function eca-chat--action-button "eca-chat")
 (declare-function eca-chat--protect-non-prompt "eca-chat")
@@ -181,6 +182,98 @@ available in this Emacs build (see `image-type-available-p')."
                               nil nil #'string=)))
     (and (image-type-available-p sym) sym)))
 
+(defconst eca-chat--image-svg-max-bytes 4000000
+  "Size in bytes of the largest image shrunk only once.
+See `eca-chat--create-image'.  To load an SVG, Emacs wraps it in
+another SVG, which encodes it in base64 once more, and librsvg
+refuses SVGs over 10 MB: images over about 5.6 MB would break.")
+
+(defun eca-chat--image-uint (data pos bytes)
+  "Return the big-endian unsigned integer of BYTES bytes at POS of DATA."
+  (let ((n 0))
+    (dotimes (i bytes)
+      (setq n (logior (ash n 8) (aref data (+ pos i)))))
+    n))
+
+(defun eca-chat--image-png-size (data)
+  "Return (WIDTH . HEIGHT) in pixels of the PNG image DATA, or nil."
+  (when (and (>= (length data) 24)
+             (string-prefix-p "\211PNG\r\n\032\n" data)
+             (string= (substring data 12 16) "IHDR"))
+    (cons (eca-chat--image-uint data 16 4)
+          (eca-chat--image-uint data 20 4))))
+
+(defun eca-chat--image-jpeg-size (data)
+  "Return (WIDTH . HEIGHT) in pixels of the JPEG image DATA, or nil.
+Nil too when DATA has Exif metadata, whose orientation may rotate
+the image in some image loaders and not in others."
+  (let ((len (length data))
+        (pos 2))
+    (when (and (> len 2) (= (aref data 0) #xff) (= (aref data 1) #xd8))
+      (catch 'size
+        (while (< (+ pos 8) len)
+          (let ((marker (aref data (1+ pos))))
+            (cond
+             ((/= (aref data pos) #xff) (throw 'size nil))
+             ;; A fill byte before the marker.
+             ((= marker #xff) (setq pos (1+ pos)))
+             ((and (= marker #xe1)
+                   (string= (substring data (+ pos 4) (+ pos 8)) "Exif"))
+              (throw 'size nil))
+             ;; A start of frame: all of C0-CF but DHT, JPG and DAC.
+             ((and (<= #xc0 marker #xcf)
+                   (not (memq marker '(#xc4 #xc8 #xcc))))
+              (throw 'size (cons (eca-chat--image-uint data (+ pos 7) 2)
+                                 (eca-chat--image-uint data (+ pos 5) 2))))
+             ;; A start of scan, which comes after the frame.
+             ((= marker #xda) (throw 'size nil))
+             (t (setq pos (+ pos 2 (eca-chat--image-uint
+                                    data (+ pos 2) 2)))))))))))
+
+(defun eca-chat--image-native-size (data type)
+  "Return (WIDTH . HEIGHT) in pixels of the image DATA of TYPE, or nil.
+It is read from the header of PNG and JPEG images, without
+decoding them.  Nil for the other types."
+  (when-let* (((stringp data))
+              (size (pcase type
+                      ('png (eca-chat--image-png-size data))
+                      ('jpeg (eca-chat--image-jpeg-size data)))))
+    (and (> (car size) 0) (> (cdr size) 0) size)))
+
+(defun eca-chat--image-svg (data type size)
+  "Return an SVG that shows the image DATA of TYPE.
+SIZE is (WIDTH . HEIGHT), the size of the image in pixels, which
+the SVG has too."
+  (let ((w (car size))
+        (h (cdr size)))
+    (concat
+     (format (concat "<svg xmlns=\"http://www.w3.org/2000/svg\""
+                     " xmlns:xlink=\"http://www.w3.org/1999/xlink\""
+                     " width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">"
+                     "<image width=\"%d\" height=\"%d\""
+                     " preserveAspectRatio=\"none\""
+                     " xlink:href=\"data:image/%s;base64,")
+             w h w h w h type)
+     (base64-encode-string data t)
+     "\"/></svg>")))
+
+(defun eca-chat--create-image (data type &rest props)
+  "Return an image of DATA, of image TYPE, with image PROPS.
+PNG and JPEG images are wrapped in an SVG, which Emacs renders at
+the size PROPS like `:max-width' give once, when it loads it.  It
+scales other images each time it draws them: with Cairo, a large
+image shrunk to fit is smoothed again on each redisplay that draws
+it, which made scrolling through chats with screenshots slow.
+Images over `eca-chat--image-svg-max-bytes', other types and Emacs
+builds without SVG support get the plain image.  TYPE nil means
+to tell it from DATA."
+  (if-let* (((<= (length data) eca-chat--image-svg-max-bytes))
+            (size (eca-chat--image-native-size data type))
+            ((image-type-available-p 'svg)))
+      (apply #'create-image (eca-chat--image-svg data type size) 'svg t
+             props)
+    (apply #'create-image data type t props)))
+
 (defun eca-chat--resolve-image-max-width ()
   "Resolve `eca-chat-image-max-width' to a pixel value or nil.
 Returns nil when no width cap should be applied.  When the user
@@ -211,7 +304,7 @@ HEIGHT nil shows it expanded.  Either way it is no wider than
 `eca-chat-image-max-width' allows."
   (let ((max-w (eca-chat--resolve-image-max-width))
         (max-h (eca-chat--image-max-height height)))
-    (apply #'create-image data type t
+    (apply #'eca-chat--create-image data type
            (append (when max-w (list :max-width max-w))
                    (when max-h (list :max-height max-h))))))
 
@@ -221,30 +314,37 @@ See `eca-chat-image-start-expanded'."
   (unless eca-chat-image-start-expanded
     eca-chat-image-compact-height))
 
-(defun eca-chat--build-inline-image (image-content &optional height)
-  "Return an Emacs image object for IMAGE-CONTENT, or nil.
-The image is at most HEIGHT pixels tall, expanded when nil.  Returns
-nil on TTY frames or when the media type is unsupported.
-IMAGE-CONTENT is a plist with `:mediaType' and `:base64' keys."
-  (when-let* (((display-graphic-p))
-              (b64 (plist-get image-content :base64))
-              (binary (base64-decode-string b64))
-              (image-type (eca-chat--image-type-from-media-type
-                           (plist-get image-content :mediaType))))
-    (eca-chat--create-inline-image binary image-type height)))
+(defun eca-chat--image-content-source (image-content)
+  "Return (DATA . TYPE), the image of IMAGE-CONTENT, or nil.
+DATA is its bytes and TYPE its Emacs `image-type'.  Nil when its
+media type is unsupported.  IMAGE-CONTENT is a plist with
+`:mediaType' and `:base64' keys."
+  (when-let* ((b64 (plist-get image-content :base64))
+              (type (eca-chat--image-type-from-media-type
+                     (plist-get image-content :mediaType))))
+    (cons (base64-decode-string b64) type)))
+
+(defun eca-chat--image-source (ov)
+  "Return (DATA . TYPE), the original image of the inline image of OV.
+DATA is its bytes and TYPE its Emacs `image-type'.  The image OV
+shows may wrap it, see `eca-chat--create-image'."
+  (or (overlay-get ov 'eca-chat-image-source)
+      (let ((image (overlay-get ov 'display)))
+        (and (eq (car-safe image) 'image)
+             (image-property image :data)
+             (cons (image-property image :data)
+                   (image-property image :type))))))
 
 (defun eca-chat--image-fallback-string (image-content)
-  "Return the textual fallback string for IMAGE-CONTENT.
+  "Return the textual fallback line for IMAGE-CONTENT, without newline.
 Used on TTY frames, for unsupported image formats, and inside
 subagent expandable blocks where overlays cannot ride along."
   (let* ((media-type (plist-get image-content :mediaType))
          (b64 (plist-get image-content :base64))
          (bytes (if b64 (length (base64-decode-string b64)) 0)))
-    (concat "\n"
-            (propertize (format "[Image: %s, %d bytes]"
-                                (or media-type "unknown") bytes)
-                        'font-lock-face 'eca-chat-system-messages-face)
-            "\n")))
+    (propertize (format "[Image: %s, %d bytes]"
+                        (or media-type "unknown") bytes)
+                'font-lock-face 'eca-chat-system-messages-face)))
 
 ;;;; Finding inline images
 
@@ -306,10 +406,8 @@ last image of the chat.  Warn and return nil when there is none."
 
 (defun eca-chat--image-variant (ov height)
   "Return the image of OV at most HEIGHT pixels tall, nil for expanded."
-  (let ((image (overlay-get ov 'display)))
-    (eca-chat--create-inline-image (image-property image :data)
-                                   (image-property image :type)
-                                   height)))
+  (let ((source (eca-chat--image-source ov)))
+    (eca-chat--create-inline-image (car source) (cdr source) height)))
 
 (defun eca-chat--image-displayed-height (image)
   "Return how many pixels tall IMAGE shows, or nil when unknown.
@@ -521,9 +619,7 @@ Creates parent directories as needed.  Writes the original bytes
 verbatim — display size does not affect the saved file."
   (interactive)
   (when-let* ((ov (eca-chat--image-target overlay)))
-    (let* ((image (overlay-get ov 'display))
-           (data (and (consp image) (eq (car image) 'image)
-                      (image-property image :data)))
+    (let* ((data (car (eca-chat--image-source ov)))
            (media-type (overlay-get ov 'eca-chat-image-media-type)))
       (cond
        ((not data)
@@ -576,40 +672,44 @@ Otherwise a textual placeholder is shown.
 When PARENT-TOOL-CALL-ID is non-nil the content is appended into
 that expandable tool-call block; expandable content stores its body
 as a plain string, so overlays would not survive — for that path we
-always use the textual fallback."
+always use the textual fallback, as on TTY frames and for media
+types Emacs can't show.
+Either way the image is a block, with an empty line on each side."
   (let* ((height (eca-chat--image-initial-height))
-         (image (and (not parent-tool-call-id)
-                     (eca-chat--build-inline-image image-content height))))
-    (cond
-     (image
-      (save-excursion
-        (goto-char (eca-chat--content-insertion-point))
-        ;; Empty until its image char is inserted, under the header
-        ;; whose buttons need it.
-        (let ((ov (make-overlay (point) (point))))
-          (overlay-put ov 'eca-chat-image t)
-          (overlay-put ov 'eca-chat-image-media-type
-                       (plist-get image-content :mediaType))
-          (overlay-put ov 'eca-chat-image-bytes
-                       (length (image-property image :data)))
-          (overlay-put ov 'eca-chat-image-height height)
-          (overlay-put ov 'display image)
-          (eca-chat--insert "\n" (eca-chat--image-header ov) "\n")
-          (let ((image-start (point)))
-            (eca-chat--insert " \n")
-            (move-overlay ov image-start (1+ image-start)))
-          ;; Gone with its image char, e.g. on a rollback.
-          (overlay-put ov 'evaporate t)
-          (overlay-put ov 'mouse-face 'highlight)
-          (overlay-put ov 'help-echo #'eca-chat--image-help-echo)
-          (overlay-put ov 'keymap (eca-chat--inline-image-keymap ov)))))
-     (parent-tool-call-id
-      (eca-chat--update-expandable-content
-       parent-tool-call-id nil
-       (eca-chat--image-fallback-string image-content) t))
-     (t
-      (eca-chat--add-text-content
-       (eca-chat--image-fallback-string image-content))))))
+         (source (and (not parent-tool-call-id)
+                      (display-graphic-p)
+                      (eca-chat--image-content-source image-content)))
+         (image (and source
+                     (eca-chat--create-inline-image
+                      (car source) (cdr source) height))))
+    (if parent-tool-call-id
+        (eca-chat--append-expandable-paragraph
+         parent-tool-call-id (eca-chat--image-fallback-string image-content))
+      (eca-chat--ensure-empty-line-before (eca-chat--content-insertion-point))
+      (if image
+          (save-excursion
+            (goto-char (eca-chat--content-insertion-point))
+            ;; Empty until its image char is inserted, under the header
+            ;; whose buttons need it.
+            (let ((ov (make-overlay (point) (point))))
+              (overlay-put ov 'eca-chat-image t)
+              (overlay-put ov 'eca-chat-image-media-type
+                           (plist-get image-content :mediaType))
+              (overlay-put ov 'eca-chat-image-source source)
+              (overlay-put ov 'eca-chat-image-bytes (length (car source)))
+              (overlay-put ov 'eca-chat-image-height height)
+              (overlay-put ov 'display image)
+              (eca-chat--insert (eca-chat--image-header ov) "\n")
+              (let ((image-start (point)))
+                (eca-chat--insert " \n\n")
+                (move-overlay ov image-start (1+ image-start)))
+              ;; Gone with its image char, e.g. on a rollback.
+              (overlay-put ov 'evaporate t)
+              (overlay-put ov 'mouse-face 'highlight)
+              (overlay-put ov 'help-echo #'eca-chat--image-help-echo)
+              (overlay-put ov 'keymap (eca-chat--inline-image-keymap ov))))
+        (eca-chat--add-text-content
+         (concat (eca-chat--image-fallback-string image-content) "\n\n"))))))
 
 (defun eca-chat--image-file-p (path)
   "Return non-nil when PATH has an image file extension."
@@ -644,19 +744,28 @@ mention is not on it."
 (defun eca-chat--image-thumbnail (path)
   "Return a thumbnail image of the file at PATH, or nil.
 Return nil when Emacs can't decode it.  Remote files are read
-through their file handler, which image loading bypasses."
+through their file handler, which image loading bypasses.  Local
+files up to `eca-chat--image-svg-max-bytes' are read too, so that
+PNG and JPEG images get shrunk only once, see
+`eca-chat--create-image'."
   (let ((props (list :max-width eca-chat-image-thumbnail-size
                      :max-height eca-chat-image-thumbnail-size
                      :ascent 'center)))
     (ignore-errors
-      (if (file-remote-p path)
-          (apply #'create-image
-                 (with-temp-buffer
-                   (set-buffer-multibyte nil)
-                   (insert-file-contents-literally path)
-                   (buffer-string))
-                 nil t props)
-        (apply #'create-image path nil nil props)))))
+      (let* ((remote (file-remote-p path))
+             (data (when (or remote
+                             (<= (file-attribute-size (file-attributes path))
+                                 eca-chat--image-svg-max-bytes))
+                     (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (insert-file-contents-literally path)
+                       (buffer-string))))
+             (type (and data (image-type-from-data data))))
+        (cond
+         ((memq type '(png jpeg))
+          (apply #'eca-chat--create-image data type props))
+         (remote (apply #'create-image data nil t props))
+         (t (apply #'create-image path nil nil props)))))))
 
 (defun eca-chat--image-keymap (command)
   "Return a keymap running COMMAND on RET and a middle click.

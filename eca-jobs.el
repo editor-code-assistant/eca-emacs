@@ -337,11 +337,6 @@ The timer skips the ticks run where the text must not change, see
   (setf (eca--session-jobs session)
         (append (plist-get params :jobs) nil))
   (eca-settings-refresh-tab "jobs" session)
-  ;; Manage timer in any live jobs buffer
-  (dolist (buf (buffer-list))
-    (when (and (buffer-live-p buf)
-               (string-match-p "eca-settings.*:jobs:" (buffer-name buf)))
-      (eca-jobs--ensure-timer session buf)))
   ;; Update the modeline and the tool calls that started the jobs, also
   ;; those of subagents, shown in the chat of their parent.
   (dolist (chat-entry (eca--session-chats session))
@@ -370,11 +365,10 @@ The timer skips the ticks run where the text must not change, see
         :params nil
         :success-callback
         (lambda (result)
-          (setf (eca--session-jobs session)
-                (append (plist-get result :jobs) nil))
           (when (buffer-live-p buf)
-            (eca-jobs--render session buf)
-            (eca-jobs--ensure-timer session buf)))))
+            (setf (eca--session-jobs session)
+                  (append (plist-get result :jobs) nil))
+            (eca-jobs--render session buf)))))
     buf))
 
 ;; Public

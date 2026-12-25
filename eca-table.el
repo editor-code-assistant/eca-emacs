@@ -617,11 +617,13 @@ separator alignment markers."
                 (setq max-disp (max max-disp disp-w)))))
           (push max-disp col-max-display)))
       (setq col-max-display (nreverse col-max-display))
-      ;; Rebuild the table
-      (delete-region tbl-beg tbl-end)
+      ;; Rebuild the table before the old one, deleted after: what ends
+      ;; with the table, like the copy scope of an answer, then still
+      ;; ends after it instead of before it.
       (goto-char tbl-beg)
       (let ((row-idx 0)
-            (sep-idx 0))
+            (sep-idx 0)
+            (old-end (copy-marker tbl-end)))
         (dolist (row parsed-rows)
           (insert indent "|")
           (if (member row-idx separator-indices)
@@ -642,7 +644,9 @@ separator alignment markers."
                      (align (nth col col-aligns)))
                 (eca-table--insert-cell cell padding align))))
           (insert "\n")
-          (setq row-idx (1+ row-idx)))))))
+          (setq row-idx (1+ row-idx)))
+        (delete-region (point) old-end)
+        (set-marker old-end nil)))))
 
 ;; Public API -------------------------------------------------------------
 

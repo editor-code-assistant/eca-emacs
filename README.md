@@ -97,7 +97,8 @@ Server / process
   resume a closed chat (`R`), refresh (`g`) and quit (`q`). When
   `eca-buttons-allow-mouse` is enabled, clicking the workspace text
   folds/unfolds it and clicking a chat switches to it
-- `eca-settings`: Open the centralized settings panel (MCP servers, and more in the future)
+- `eca-settings`: Open the settings panel
+- `eca-settings-open-menu`: Choose a settings tab (MCPs, Jobs, Providers or Global Config), also available from the ⚙ in the chat header
 - `eca-mcp-toggle-server`: Filter MCP servers and start, stop, or connect one
 - `eca-open-global-config`: Open ECA global config file
 
@@ -141,7 +142,7 @@ Chat
 - `eca-chat-toggle-expandable-block`: Toggle current expandable block at point
 - `eca-chat-expand-all-blocks`: Expand all expandable blocks in current chat
 - `eca-chat-collapse-all-blocks`: Collapse all expandable blocks in current chat
-- `eca-chat-timeline`: Show user prompt history as a timeline
+- `eca-chat-timeline` (`C-c C-S-h` or `⌕` in the chat header): Jump to a loaded flag or message. Type any part of a flag name or message with default Emacs completion. Custom completion styles still apply. In `*Completions*` and Vertico with grouping enabled, flags come first, then your messages, newest first in each group. Long rows show the highlighted match in context. Known times stay on the right (`14:32` today, `1d 14:32` yesterday). Flag previews are for context only. Load older history first to include it in the search.
 - `eca-chat-load-older-history`: Load and prepend the previous (older) page of the chat's history, also reachable via the "Load older messages" link at the top of the chat. Bound to `C-c C-S-o`.
 - `eca-chat-dictate`: Dictate the prompt: tap to record and again to transcribe, or hold to talk; the ECA server transcribes with the provider of the chat's model and the text goes into the prompt, unsent. See [Voice dictation](#voice-dictation). While it records, `eca-chat-dictation-stop` (`RET`) transcribes and `eca-chat-dictation-cancel` (`C-g`) cancels.
 - `eca-chat-talk`: Use whisper.el to send a prompt via voice.
@@ -217,10 +218,11 @@ Chat
 - `eca-chat-expandable-block-tint`: Percentage of the color of their bar in the background of expanded blocks, their label included, from their bar on (default `7`); failed tool calls take `eca-chat-expandable-block-error-tint` (default `12`), and user messages, their header included, `eca-chat-user-message-tint` of `eca-chat-user-message-bar-face` (default `10`). `0` leaves them on the default background.
 - `eca-chat-expandable-block-open-symbol`: Symbol used for expandable blocks in open state, with `eca-chat-expandable-block-arrows`.
 - `eca-chat-expandable-block-close-symbol`: Symbol used for expandable blocks in closed state, with `eca-chat-expandable-block-arrows`.
-- `eca-chat-mcp-tool-call-loading-symbol`: Symbol used for MCP tool calls while loading.
-- `eca-chat-mcp-tool-call-pending-approval-symbol`: Symbol used for MCP tool calls waiting for approval (default `🚧`), with `eca-chat-expandable-block-arrows` only: the bar tells it otherwise.
-- `eca-chat-mcp-tool-call-error-symbol`: Symbol used for MCP tool calls when they fail or are rejected (default `✕`), shown with `eca-chat-tool-call-error-face`, with `eca-chat-expandable-block-arrows` only: the bar tells it otherwise.
-- `eca-chat-mcp-tool-call-success-symbol`: Symbol used for MCP tool calls when they succeed (default `✔`), shown with `eca-chat-tool-call-success-face`, with `eca-chat-expandable-block-arrows` only: the bar tells it otherwise.
+- `eca-chat-show-tool-call-status-symbols`: Show status symbols alongside colored bars and in background job buttons (default `nil`). Changes apply when a label is drawn or updated. When `eca-chat-expandable-block-arrows` is enabled, ordinary tool calls show status symbols regardless of this setting.
+- `eca-chat-mcp-tool-call-loading-symbol`: Symbol for loading or running tools (default `⏳`).
+- `eca-chat-mcp-tool-call-pending-approval-symbol`: Symbol for tools waiting for approval (default `🚧`).
+- `eca-chat-mcp-tool-call-error-symbol`: Symbol for failed or rejected tools (default `✕`), shown with `eca-chat-tool-call-error-face`.
+- `eca-chat-mcp-tool-call-success-symbol`: Symbol for successful tools (default `✔`), shown with `eca-chat-tool-call-success-face`.
 - `eca-chat-expand-pending-approval-tools`: Whether to auto-expand tool calls that are pending approval.
 - `eca-chat-shrink-called-tools`: Whether to auto-shrink tool calls after they have been executed.
 - `eca-chat-tab-line`: Whether to show a tab line with chat tabs at the top of each chat window (default `t`). Each tab shows the chat status (pending approval, loading) and title.
@@ -333,9 +335,9 @@ You can access the transient menu with common commands via `M-x eca-transient-me
 | Chat: save image at point (or last)           | <kbd>C-c</kbd> <kbd>C-z</kbd> <kbd>s</kbd> |
 | Chat: open transient menu                     | <kbd>C-c</kbd> <kbd>.</kbd>        |
 | Chat: go to settings                          | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
-| Settings: go to chat                          | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
-| Settings: refresh current tab                 | <kbd>g</kbd>                        |
-| Settings: quit                                | <kbd>q</kbd>                        |
+| Settings: close panel, including Global Config | <kbd>C-c</kbd> <kbd>C-,</kbd>      |
+| Settings: refresh current read-only tab        | <kbd>g</kbd>                        |
+| Settings: close panel from a read-only tab     | <kbd>q</kbd> (default `quit-window` binding) |
 | Settings: open transient menu                 | <kbd>C-c</kbd> <kbd>.</kbd>        |
 | MCPs tab: show/hide the details of a server   | <kbd>RET</kbd> / <kbd>TAB</kbd>    |
 | MCPs tab: start, stop, retry or connect       | <kbd>s</kbd>                        |
