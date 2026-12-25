@@ -4127,6 +4127,88 @@ QUESTION is a pending question plist, or (:tool-call-id ID)."
   (mapcar (lambda (args) (list (plist-get (nth 1 args) :id) (nth 2 args)))
           (spy-calls-all-args 'eca-api-send-request-response)))
 
+(defconst eca-chat-test--markdown-question
+  (concat "Pick a fix for `ask_user`.\n\n"
+          "- **Client**: render Markdown.\n"
+          "- **Prompt**: add breaks.")
+  "A multi-line Markdown question, like long `ask_user' questions.")
+
+(defun eca-chat-test--question-face-at (string)
+  "Return the `font-lock-face' at the first occurrence of STRING."
+  (save-excursion
+    (goto-char (point-min))
+    (search-forward string)
+    (get-text-property (match-beginning 0) 'font-lock-face)))
+
+(defun eca-chat-test--prefix-at (string prop)
+  "Return the PROP prefix, without properties, at the line of STRING."
+  (save-excursion
+    (goto-char (point-min))
+    (search-forward string)
+    (when-let* ((prefix (get-text-property (line-beginning-position) prop)))
+      (substring-no-properties prefix))))
+
+(describe "ask_user question rendering"
+  ;; Regression: the whole question was painted with the bold
+  ;; `eca-chat-question-face', which hid its Markdown emphasis, and only
+  ;; its first line had the prefix of the block, so the other lines and
+  ;; the wrapped ones started at the left edge, out of the block.
+  :var (buf session)
+  (before-each
+    (setq buf (eca-chat-test--make-render-buffer)
+          session (make-eca--session))
+    (spy-on 'eca-chat--get-chat-buffer :and-return-value buf)
+    (spy-on 'eca-api-send-request-response)
+    (spy-on 'eca-chat--notify-status-changed))
+
+  (after-each
+    (kill-buffer buf))
+
+  (it "paints only the Q: marker with the question face"
+    (let* ((label (eca-chat--question-label "Use **this**?\nOr that?" "> "))
+           (body-start (length "Q:")))
+      (expect (get-text-property 0 'font-lock-face label)
+              :to-be 'eca-chat-question-face)
+      (expect (text-property-any body-start (length label) 'font-lock-face
+                                 'eca-chat-question-face label)
+              :to-be nil)
+      (expect (get-text-property (string-search "Or" label) 'line-prefix label)
+              :to-equal "> ")
+      (expect (get-text-property body-start 'wrap-prefix label)
+              :to-equal "> ")))
+
+  (it "keeps every line of the question in the bar of its tool call"
+    (eca-chat--with-current-buffer buf
+      (eca-chat-test--add-tool-calls session "tc-1")
+      (eca-chat-handle-ask-question
+       session (list :id 1 :method "chat/askQuestion")
+       (list :chatId "chat-1" :question eca-chat-test--markdown-question
+             :toolCallId "tc-1" :options (vector (list :label "A"))))
+      (let ((bar-prefix (substring-no-properties
+                         (eca-chat--expandable-label-next-line-prefix
+                          nil 'eca-chat-question-face))))
+        (expect bar-prefix :to-match eca-chat--expandable-bar-symbol)
+        (expect (eca-chat-test--question-face-at "Q:")
+                :to-be 'eca-chat-question-face)
+        (dolist (line '("Pick a fix" "**Client**" "**Prompt**"))
+          (expect (eca-chat-test--question-face-at line) :to-be nil)
+          (expect (eca-chat-test--prefix-at line 'wrap-prefix)
+                  :to-equal bar-prefix))
+        (dolist (line '("**Client**" "**Prompt**"))
+          (expect (eca-chat-test--prefix-at line 'line-prefix)
+                  :to-equal bar-prefix)))))
+
+  (it "leaves the standalone question text unpainted"
+    (eca-chat--with-current-buffer buf
+      (eca-chat-handle-ask-question
+       session (list :id 1 :method "chat/askQuestion")
+       (list :chatId "chat-1" :question eca-chat-test--markdown-question
+             :options (vector (list :label "A"))))
+      (expect (eca-chat-test--question-face-at "Q:")
+              :to-be 'eca-chat-question-face)
+      (expect (eca-chat-test--question-face-at "Pick a fix") :to-be nil)
+      (expect (eca-chat-test--question-face-at "**Client**") :to-be nil))))
+
 (describe "concurrent ask_user questions"
   ;; Regression: parallel `ask_user' tool calls send several
   ;; `chat/askQuestion' requests at once.  Only the last one was tracked,

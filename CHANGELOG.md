@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bugfix: `ask_user` questions were hard to read. The whole question was bold in the color of `eca-chat-question-face`, which hid its Markdown emphasis and inline code, and only its first line had the bar of its block: its other lines and its wrapped lines started at the left edge, out of the block, so a long question read as one wall of text. Only the `Q:` marker now has `eca-chat-question-face`, which still colors the bar, and the question renders as Markdown like the answers of the assistant: paragraphs, lists, **bold** and `code`. Every line of the question, wrapped ones too, keeps the bar of the block, or its indent with `eca-chat-expandable-block-arrows`.
 - Set `eca-chat-show-tool-call-status-symbols` to show status symbols alongside colored tool call bars and in background job buttons.
 - Show how long the current chat status has been displayed. The spinner keeps ticking while you work in another buffer without clearing prompt undo history. Tool calls that ran for less than a second no longer show `0s`.
 - Bugfix: bursts of messages from the server could freeze Emacs for seconds. The process filter no longer copies the rest of the batch for each message it reads.

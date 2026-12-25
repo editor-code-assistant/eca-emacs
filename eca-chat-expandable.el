@@ -604,6 +604,17 @@ The lines of blocks nested in it start with it too, its bar first."
      (-some-> (eca-chat--get-expandable-content parent-id)
        (overlay-get 'eca-chat--expandable-content-bar-face)))))
 
+(defun eca-chat--expandable-label-next-line-prefix (parent-id bar-face)
+  "Return the prefix of the label lines after the first of a block.
+Like the approval lines of a tool call, they start with the bar of
+the block, in BAR-FACE, after the prefix of PARENT-ID, its parent
+when nested.  With `eca-chat-expandable-block-arrows', they line up
+with the text of the label instead."
+  (if eca-chat-expandable-block-arrows
+      (make-string (1+ (length eca-chat-expandable-block-open-symbol)) ?\s)
+    (concat (eca-chat--expandable-parent-prefix parent-id)
+            (eca-chat--expandable-line-prefix bar-face))))
+
 (defun eca-chat--expandable-chevron (open?)
   "Return the chevron of a block, expanded when OPEN?, one column wide.
 See `eca-chat-expandable-block-chevrons'."
