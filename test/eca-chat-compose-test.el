@@ -151,7 +151,126 @@
             (kill-buffer buf))
           (expect (nth 0 sent) :to-equal prompt)
           (expect (nth 1 sent) :to-equal (list eca-chat-compose-test--context))
-          (expect (nth 2 sent) :to-equal "explain @/ws/src/foo.el"))))
+          (expect (nth 2 sent) :to-equal "explain @/ws/src/foo.el")))
+
+      (describe "by the status of the target chat"
+        (let (buf)
+          (before-each
+            (setq buf (generate-new-buffer " *compose-status*"))
+            (spy-on 'eca-chat--send-prompt)
+            (spy-on 'eca-api-notify)
+            (spy-on 'quit-window)
+            (with-current-buffer buf
+              (eca-chat-compose-mode)
+              (insert "  mind the tests  ")
+              (setq eca-chat-compose--target-buffer target-buffer)))
+
+          (after-each
+            (when (buffer-live-p buf)
+              (kill-buffer buf)))
+
+          (it "steers the text into the running prompt of a running chat"
+            (with-current-buffer target-buffer
+              (setq-local eca-chat--chat-loading t))
+            (with-current-buffer buf
+              (eca-chat-compose-send))
+            (expect 'eca-chat--send-prompt :not :to-have-been-called)
+            (expect 'eca-api-notify :to-have-been-called-with
+                    session
+                    :method "chat/promptSteer"
+                    :params (list :chatId "chat-1" :message "mind the tests"))
+            (expect 'quit-window :to-have-been-called))
+
+          (it "steers the text into the running prompt of a chat waiting for an approval"
+            (with-current-buffer target-buffer
+              (goto-char (point-min))
+              (let ((inhibit-read-only t))
+                (insert (propertize "[accept]"
+                                    'eca-tool-call-pending-approval-accept t))))
+            (with-current-buffer buf
+              (eca-chat-compose-send))
+            (expect 'eca-chat--send-prompt :not :to-have-been-called)
+            (expect 'eca-api-notify :to-have-been-called-with
+                    session
+                    :method "chat/promptSteer"
+                    :params (list :chatId "chat-1" :message "mind the tests")))
+
+          (it "refuses a chat waiting for an answer, keeping the compose buffer"
+            (with-current-buffer target-buffer
+              (setq-local eca-chat--chat-loading t)
+              (setq-local eca-chat--pending-questions (list '(:question "Which one?"))))
+            (with-current-buffer buf
+              (expect (eca-chat-compose-send)
+                      :to-throw 'user-error '("The chat is waiting for an answer")))
+            (expect 'eca-chat--send-prompt :not :to-have-been-called)
+            (expect 'eca-api-notify :not :to-have-been-called)
+            (expect 'quit-window :not :to-have-been-called)
+            (expect (with-current-buffer buf (buffer-string))
+                    :to-equal "  mind the tests  ")
+            (expect (eca-chat-compose-test--prompt target-buffer) :to-equal ""))
+
+          (it "refuses a chat waiting for an answer and an approval"
+            (with-current-buffer target-buffer
+              (setq-local eca-chat--chat-loading t)
+              (setq-local eca-chat--pending-questions (list '(:question "Which one?")))
+              (goto-char (point-min))
+              (let ((inhibit-read-only t))
+                (insert (propertize "[accept]"
+                                    'eca-tool-call-pending-approval-accept t))))
+            (with-current-buffer buf
+              (expect (eca-chat-compose-send)
+                      :to-throw 'user-error '("The chat is waiting for an answer")))
+            (expect 'eca-api-notify :not :to-have-been-called)))))
+
+    (describe "eca-chat-compose-sent-functions"
+      (let (buf calls)
+        (before-each
+          (setq calls nil)
+          (setq buf (generate-new-buffer " *compose-hook*"))
+          (spy-on 'eca-chat--send-prompt)
+          (spy-on 'eca-api-notify)
+          (spy-on 'quit-window :and-call-fake
+                  (lambda (&rest _) (kill-buffer (current-buffer))))
+          (with-current-buffer buf
+            (eca-chat-compose-mode)
+            (insert "  mind the tests  ")
+            (setq eca-chat-compose--target-buffer target-buffer)
+            ;; Buffer-local, as a caller of `eca-chat-compose' adds it.
+            (add-hook 'eca-chat-compose-sent-functions
+                      (lambda (chat text)
+                        (push (list (current-buffer) chat text) calls))
+                      nil t)))
+
+        (after-each
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))
+
+        (it "runs in the compose buffer with the chat and the text once sent"
+          (with-current-buffer buf
+            (eca-chat-compose-send))
+          (expect 'eca-chat--send-prompt :to-have-been-called)
+          (expect calls :to-equal (list (list buf target-buffer "mind the tests")))
+          (expect (buffer-live-p buf) :not :to-be-truthy))
+
+        (it "runs once the text is steered into a running chat"
+          (with-current-buffer target-buffer
+            (setq-local eca-chat--chat-loading t))
+          (with-current-buffer buf
+            (eca-chat-compose-send))
+          (expect 'eca-api-notify :to-have-been-called)
+          (expect calls :to-equal (list (list buf target-buffer "mind the tests"))))
+
+        (it "does not run when the chat waits for an answer"
+          (with-current-buffer target-buffer
+            (setq-local eca-chat--pending-questions (list '(:question "Which one?"))))
+          (with-current-buffer buf
+            (expect (eca-chat-compose-send) :to-throw 'user-error))
+          (expect calls :to-be nil))
+
+        (it "does not run when the compose is cancelled"
+          (with-current-buffer buf
+            (eca-chat-compose-cancel))
+          (expect calls :to-be nil))))
 
     (describe "eca-chat-compose-cancel"
       (it "kills the compose buffer without sending anything"
