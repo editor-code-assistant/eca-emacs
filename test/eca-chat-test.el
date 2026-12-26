@@ -370,6 +370,25 @@ The returned timers are never activated."
         (when (buffer-live-p chat)
           (kill-buffer chat)))))
 
+  (it "ticks the turn time in its own chat's mode line only"
+    (let ((session (make-eca--session)) chat)
+      (spy-on 'eca-session :and-return-value session)
+      (unwind-protect
+          (progn
+            (setq chat (eca-chat-test--make-tab-chat session "A" "Loading"))
+            (with-current-buffer chat
+              (eca-chat--set-chat-loading session t)
+              (spy-on 'eca-chat--force-tab-line-update)
+              (spy-on 'force-mode-line-update)
+              (timer-event-handler eca-chat--modeline-timer)
+              (expect 'eca-chat--force-tab-line-update :not :to-have-been-called)
+              (expect 'force-mode-line-update :to-have-been-called-with)))
+        (when (and (buffer-live-p chat)
+                   (buffer-local-value 'eca-chat--modeline-timer chat))
+          (cancel-timer (buffer-local-value 'eca-chat--modeline-timer chat)))
+        (when (buffer-live-p chat)
+          (kill-buffer chat)))))
+
   (it "updates the cached tab list after registration and removal"
     (let ((session (make-eca--session)) a b)
       (spy-on 'eca-session :and-return-value session)
