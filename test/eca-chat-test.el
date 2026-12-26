@@ -2874,6 +2874,10 @@ ROOTS are the workspace roots."
                      (goto-char (point-min))
                      (search-forward "new reply")
                      (match-beginning 0))))
+          ;; The history is propertized already, as it is when a reply
+          ;; streams in: else `syntax-ppss' would propertize the old
+          ;; turn, before any header, while it propertizes the new one.
+          (syntax-propertize (point-max))
           (spy-on 'markdown-find-previous-prop :and-call-fake
                   (lambda (&rest _)
                     (push (point-min) fence-scans)
