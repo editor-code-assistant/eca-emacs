@@ -1257,6 +1257,9 @@ Each is a (URL . TITLE) cons.  See `eca-chat--insert-turn-sources'.")
   "Cons of the key and value of the last `eca-chat--mode-line-layout'.")
 (defvar eca-chat--theme-generation 0
   "Count of theme switches, to invalidate caches of rendered widths.")
+(defvar-local eca-chat--line-cache nil
+  "The header and mode lines last built, see `eca-chat--cached-line'.
+A list of (LINE WINDOW KEY . VALUE).")
 
 (defvar-local eca-chat--tool-call-elapsed-times (make-hash-table :test 'equal)
   "Mapping tool-call ID to `current-time' when toolCallRunning was received.")
@@ -3746,10 +3749,7 @@ the current line, making this predicate true at any end of line)."
 (defun eca-chat--header-timeline-button (options)
   "Return the timeline button if it fits between OPTIONS and the gear."
   ;; Don't collect or sort the timeline during redisplay.
-  (when (cl-loop for ov being the hash-values of eca-chat-expandable--id->ov
-                 thereis (and (eq (overlay-buffer ov) (current-buffer))
-                              (or (overlay-get ov 'eca-chat--user-message-id)
-                                  (overlay-get ov 'eca-chat--flag-text))))
+  (when (eca-chat--header-has-timeline-p)
     (let* ((icon (propertize "⌕" 'face '(eca-chat-option-key-face header-line)))
            (width (eca-chat--string-pixel-width icon))
            (left (propertize (apply #'concat options) 'face 'header-line)))
@@ -3762,8 +3762,76 @@ the current line, making this predicate true at any end of line)."
                 (propertize icon 'keymap map 'pointer 'hand
                             'help-echo "Search your messages and flags (C-c C-S-h)")))))))
 
+(defun eca-chat--line-key-equal (a b)
+  "Return non-nil when the vectors A and B have `eql' slots.
+Slots that are vectors in both are compared the same way."
+  (and (= (length a) (length b))
+       (cl-loop for x across a
+                for y across b
+                always (if (and (vectorp x) (vectorp y))
+                           (eca-chat--line-key-equal x y)
+                         (eql x y)))))
+
+(defun eca-chat--cached-line (line key build)
+  "Return the LINE of the selected window, building it when KEY changes.
+LINE is `header' or `mode'.  KEY is a vector of everything the line
+shows, its slots compared with `eql': while it is the same, the last
+value BUILD returned for the window is returned again, the same
+object, instead of calling BUILD.  Redisplay asks for the lines of
+each window showing the chat many times per second, while they
+change much less often."
+  (let ((window (selected-window))
+        (entry nil))
+    (cl-loop for e in eca-chat--line-cache
+             when (and (eq (car e) line) (eq (cadr e) window))
+             return (setq entry e))
+    (if (and entry (eca-chat--line-key-equal key (nth 2 entry)))
+        (nthcdr 3 entry)
+      (let ((value (funcall build)))
+        (if entry
+            (setcdr (cdr entry) (cons key value))
+          (setq-local eca-chat--line-cache
+                      (cons (cl-list* line window key value)
+                            (cl-remove-if-not
+                             (lambda (e) (window-live-p (cadr e)))
+                             eca-chat--line-cache))))
+        value))))
+
+(defun eca-chat--line-display-key ()
+  "Return what the pixel widths in the lines of a chat depend on.
+That's the selected frame's font, theme and the face remapping of
+the chat, e.g. by `text-scale-adjust'."
+  (vector (frame-char-width) eca-chat--theme-generation
+          custom-enabled-themes face-remapping-alist
+          ;; Its remapping may change in place.
+          (bound-and-true-p text-scale-mode-amount)))
+
+(defun eca-chat--header-has-timeline-p ()
+  "Return non-nil when the chat has user messages or flags to search."
+  (cl-loop for ov being the hash-values of eca-chat-expandable--id->ov
+           thereis (and (eq (overlay-buffer ov) (current-buffer))
+                        (or (overlay-get ov 'eca-chat--user-message-id)
+                            (overlay-get ov 'eca-chat--flag-text))
+                        t)))
+
 (defun eca-chat--header-line-string (session)
-  "Return the chat header line for SESSION."
+  "Return the chat header line for SESSION.
+It is built again only when what it shows changes, see
+`eca-chat--cached-line'."
+  (eca-chat--cached-line
+   'header
+   (vector session
+           (eca-chat--model)
+           (eca-chat--agent)
+           (eca-chat--variant)
+           (and (eca--session-p session) (eca--session-tool-servers session))
+           (eca-chat--header-has-timeline-p)
+           (window-body-width nil t)
+           (eca-chat--line-display-key))
+   (lambda () (eca-chat--header-line-build session))))
+
+(defun eca-chat--header-line-build (session)
+  "Build the chat header line for SESSION."
   (when-let* ((options (eca-chat--header-line-options session)))
     (let ((gear-keymap (make-sparse-keymap)))
       (define-key gear-keymap (kbd "<header-line> <mouse-1>") #'eca-settings-open-menu)
@@ -4645,6 +4713,57 @@ cached while the texts, window width, font and theme are the same."
         layout))))
 
 (defun eca-chat--mode-line-string (session)
+  "Return the mode-line string for SESSION.
+It is built again only when what it shows changes, see
+`eca-chat--cached-line' and `eca-chat--mode-line-build'.  A running
+turn's time changes once a second, and so do the quota's ages."
+  (eca-chat--cached-line
+   'mode
+   (vector session
+           eca-chat--closed
+           eca-chat-mode-line-format
+           (and (eca--session-p session)
+                (eca--session-workspace-folders session))
+           (and (eca--session-p session) (eca--session-jobs session))
+           (and (eca--session-p session) (eca--session-init-tasks session))
+           eca-chat--custom-title
+           eca-chat--title
+           eca-chat--turn-usage-told
+           ;; The seconds of the running turn, else of the clock for
+           ;; the ages of the quota: at most one rebuild a second.
+           (cond
+            (eca-chat--prompt-start-time
+             (floor (- (float-time) (float-time eca-chat--prompt-start-time))))
+            (eca-chat--quota (floor (float-time))))
+           eca-chat--turn-duration-secs
+           (eca-chat--has-pending-approvals-p)
+           eca-chat--message-output-tps
+           eca-chat-tps-format
+           eca-chat--context-breakdown
+           eca-chat--session-auto-compact-percentage
+           eca-chat-context-bar-width
+           eca-chat-context-bar-show-compaction-marker
+           eca-chat--message-input-tokens
+           eca-chat--message-output-tokens
+           eca-chat--session-tokens
+           eca-chat--message-cost
+           eca-chat--session-cost
+           eca-chat--quota
+           eca-chat--session-limit-context
+           eca-chat--session-limit-output
+           eca-chat-usage-string-format
+           eca-chat--server-version
+           (eca-chat--trust)
+           (display-graphic-p)
+           eca-chat-trust-on-symbol
+           eca-chat-trust-off-symbol
+           eca-chat-trust-on-symbol-tty
+           eca-chat-trust-off-symbol-tty
+           (eca-chat--mode-line-available-width)
+           (eca-chat--line-display-key))
+   (lambda () (eca-chat--mode-line-build session))))
+
+(defun eca-chat--mode-line-build (session)
   "Build mode-line string for SESSION from `eca-chat-mode-line-format'.
 When the window is too narrow for both sides, the start of the left
 side is elided, or of the right side when it does not fit alone, so
