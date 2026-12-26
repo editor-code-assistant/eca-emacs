@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Perf: many chats streaming at once cost Emacs less. The server output no longer goes through a temporary buffer for each message, which created and killed 60 buffers a second with 10 chats busy. The turn time of a loading chat now redraws that chat's mode line only, where each busy chat cleared the tab lines of every chat window and redrew every mode line once a second. Measured with the new `benchmarks/eca-redisplay-bench.sh`, which streams fake server output to 30 chats in a child Emacs on a virtual display: `set-window-parameter` 96/s → 9/s, buffers created 59/s → 0/s.
 - Set `eca-chat-show-tool-call-status-symbols` to show status symbols alongside colored tool call bars and in background job buttons.
 - Show how long the current chat status has been displayed. The spinner keeps ticking while you work in another buffer without clearing prompt undo history. Tool calls that ran for less than a second no longer show `0s`.
 - Bugfix: bursts of messages from the server could freeze Emacs for seconds. The process filter no longer copies the rest of the batch for each message it reads.
