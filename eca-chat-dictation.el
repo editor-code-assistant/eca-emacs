@@ -352,6 +352,7 @@ transcribes the recording, \\[eca-chat-dictation-cancel] cancels it."
                            (user-error "%s" (eca-error "Could not start the recorder %s: %s"
                                                        (car command) (error-message-string err)))))))
     (process-put process 'eca-chat-buffer buffer)
+    (process-put process 'eca-file file)
     (process-put process 'eca-stop (if (string= "ffmpeg" (file-name-base (car command))) 'quit 'interrupt))
     (setq-local eca-chat--dictation-state 'recording)
     (setq-local eca-chat--dictation-process process)
@@ -391,20 +392,24 @@ transcribes the recording, \\[eca-chat-dictation-cancel] cancels it."
           (output (eca-chat--dictation-process-output process)))
       (when (buffer-live-p (process-buffer process))
         (kill-buffer (process-buffer process)))
-      (when (buffer-live-p buffer)
-        (with-current-buffer buffer
-          (when (eq process eca-chat--dictation-process)
-            (setq-local eca-chat--dictation-process nil)
-            (cond
-             ((eq intent 'cancel)
-              (eca-chat--dictation-reset))
-             ((eca-chat--dictation-has-audio-p eca-chat--dictation-file)
-              (unless intent
-                (eca-info "Reached the %s seconds dictation limit: transcribing" eca-chat-dictation-max-seconds))
-              (eca-chat--dictation-transcribe))
-             (t
-              (eca-chat--dictation-reset)
-              (eca-error "Nothing was recorded%s" (if output (concat ": " output) ""))))))))))
+      (if (eq intent 'cancel)
+          ;; Dropped again now that it exited: a recorder killed while
+          ;; it opened its file could write it after the cancel deleted it.
+          (let ((file (process-get process 'eca-file)))
+            (when (and file (file-exists-p file))
+              (delete-file file)))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (when (eq process eca-chat--dictation-process)
+              (setq-local eca-chat--dictation-process nil)
+              (cond
+               ((eca-chat--dictation-has-audio-p eca-chat--dictation-file)
+                (unless intent
+                  (eca-info "Reached the %s seconds dictation limit: transcribing" eca-chat-dictation-max-seconds))
+                (eca-chat--dictation-transcribe))
+               (t
+                (eca-chat--dictation-reset)
+                (eca-error "Nothing was recorded%s" (if output (concat ": " output) "")))))))))))
 
 ;;;; Transcribing
 
@@ -514,7 +519,9 @@ A space separates it from a word before it.  It isn't sent."
       (eca-chat--dictation-reset)
       (when (process-live-p process)
         (process-put process 'eca-intent 'cancel)
-        (delete-process process)))))
+        ;; Not `delete-process', which forgets it at once: its sentinel
+        ;; must run once it really exited, to drop what it wrote.
+        (kill-process process)))))
 
 (defun eca-chat--dictation-finish ()
   "Stop the current chat's recording and transcribe it."
