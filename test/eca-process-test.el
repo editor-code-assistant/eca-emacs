@@ -380,7 +380,19 @@ For the commands of `eca-process-test--unzip-script'."
                (filter (eca-process--make-filter (lambda (msg) (push msg received)))))
           (funcall filter nil (substring bytes 0 split))
           (funcall filter nil (substring bytes split))
-          (expect (nreverse received) :to-equal messages))))))
+          (expect (nreverse received) :to-equal messages)))))
+
+  (it "parses messages without a buffer per message"
+    (let* ((bytes (encode-coding-string
+                   (mapconcat #'eca-api--make-message '((:id 1) (:id 2)) "")
+                   'utf-8-unix))
+           received
+           (filter (eca-process--make-filter (lambda (msg) (push msg received)))))
+      (spy-on 'generate-new-buffer :and-call-through)
+      (funcall filter nil bytes)
+      ;; Before any other `expect', whose matchers may make buffers.
+      (expect 'generate-new-buffer :not :to-have-been-called)
+      (expect (nreverse received) :to-equal '((:id 1) (:id 2))))))
 
 (describe "eca-process-start"
   (before-each
