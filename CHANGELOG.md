@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Chats redisplay faster: the header line and mode line are built again only when what they show changes, at most once a second for the time of a running turn, instead of on each redisplay.
+- `global-flycheck-mode` no longer turns flycheck on in chats, where it has nothing to check but runs its hooks on each keystroke.
 - Set `eca-chat-show-tool-call-status-symbols` to show status symbols alongside colored tool call bars and in background job buttons.
 - Show how long the current chat status has been displayed. The spinner keeps ticking while you work in another buffer without clearing prompt undo history. Tool calls that ran for less than a second no longer show `0s`.
 - Bugfix: bursts of messages from the server could freeze Emacs for seconds. The process filter no longer copies the rest of the batch for each message it reads.
