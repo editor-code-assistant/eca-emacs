@@ -339,11 +339,26 @@ Emacs draws a character with the first of FONTS having it."
                 (file eca-chat--dictation-file))
             (eca-chat-dictation-cancel)
             (expect eca-chat--dictation-state :to-be nil)
-            (expect (eca-chat-dictation-test--await (lambda () (not (process-live-p process))))
-                    :to-be-truthy)
-            (expect (file-exists-p file) :to-be nil)))
+            ;; Dropped once the recorder exited, by its sentinel, which
+            ;; can run after `process-live-p' already says it's dead.
+            (expect (eca-chat-dictation-test--await
+                     (lambda () (not (or (process-live-p process) (file-exists-p file)))))
+                    :to-be-truthy)))
         (accept-process-output nil 0.2)
         (expect 'eca-api-request-async :not :to-have-been-called))
+
+      (it "drops a recording the cancelled recorder writes before it dies"
+        (setq eca-chat-dictation-record-command (eca-chat-dictation-test--recorder wav 30))
+        (with-current-buffer buffer
+          (eca-chat-dictate)
+          (let ((process eca-chat--dictation-process)
+                (file eca-chat--dictation-file))
+            (eca-chat-dictation-cancel)
+            ;; The recorder wrote it after the cancel deleted it.
+            (copy-file wav file t)
+            (expect (eca-chat-dictation-test--await
+                     (lambda () (not (or (process-live-p process) (file-exists-p file)))))
+                    :to-be-truthy))))
 
       (it "says nothing was recorded when the recorder wrote no audio"
         (setq eca-chat-dictation-record-command
