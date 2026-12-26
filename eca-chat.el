@@ -33,6 +33,9 @@
 
 (autoload 'eca-chat-timeline "eca-chat-timeline" nil t)
 
+(defvar flycheck-global-modes)
+(declare-function flycheck-mode "ext:flycheck" (&optional arg))
+
 ;; Variables
 
 (eval-and-compile
@@ -5904,6 +5907,13 @@ CHILD, NAME, DOCSTRING and BODY are passed down."
 
     (add-hook 'eldoc-documentation-functions #'eca-chat-eldoc-function nil t)
     (eldoc-mode 1)
+
+    ;; A chat has nothing for flycheck to check, yet its hooks run on
+    ;; each keystroke.  The buffer-local value also keeps a
+    ;; `global-flycheck-mode' turned on later out of the chat.
+    (setq-local flycheck-global-modes nil)
+    (when (bound-and-true-p flycheck-mode)
+      (flycheck-mode -1))
 
     (add-hook 'kill-buffer-hook #'eca-chat--on-buffer-killed nil t)
 
