@@ -914,12 +914,17 @@ tool calls with full diffs) are reassembled correctly."
                       remaining (- remaining size))
                 (when (zerop remaining)
                   (setq remaining nil)
+                  ;; Parse the string: a temporary buffer per message
+                  ;; created and killed a buffer for each one.
                   (condition-case err
-                      (with-temp-buffer
-                        (apply #'insert (nreverse (prog1 body (setq body nil))))
-                        (decode-coding-region (point-min) (point-max) 'utf-8)
-                        (goto-char (point-min))
-                        (push (eca-api--json-read-buffer) messages))
+                      (let ((pieces (nreverse (prog1 body (setq body nil)))))
+                        (push (eca-api--json-read-string
+                               (decode-coding-string
+                                (if (cdr pieces)
+                                    (apply #'concat pieces)
+                                  (car pieces))
+                                'utf-8 t))
+                              messages))
                     (error
                      (setq body nil)
                      (eca-warn "Failed to parse the following chunk:\n'''\n%s\n'''\nwith message %s"
