@@ -5,6 +5,13 @@
 (require 'eca-chat-test-helpers
          (expand-file-name "eca-chat-test-helpers" (file-name-directory load-file-name)))
 
+(defun eca-chat-line-cache-test--same-line-p (a b)
+  "Return non-nil when the strings A and B have the same text and properties.
+Unlike `equal-including-properties' before Emacs 29, compare the
+property values with `equal': each build makes new keymaps and faces."
+  (and (equal a b)
+       (equal (object-intervals a) (object-intervals b))))
+
 (describe "eca-chat header line cache"
   :var (buf session)
   (before-each
@@ -23,7 +30,7 @@
   (it "is the line it would build"
     (with-current-buffer buf
       (let ((header (eca-chat--header-line-string session)))
-        (expect (equal-including-properties
+        (expect (eca-chat-line-cache-test--same-line-p
                  (apply #'concat header)
                  (apply #'concat (eca-chat--header-line-build session)))
                 :to-be-truthy))))
@@ -104,7 +111,7 @@
     (with-current-buffer buf
       (setq-local eca-chat--session-tokens 1000)
       (setq-local eca-chat--session-limit-context 200000)
-      (expect (equal-including-properties
+      (expect (eca-chat-line-cache-test--same-line-p
                (eca-chat--mode-line-string session)
                (eca-chat--mode-line-build session))
               :to-be-truthy)))
