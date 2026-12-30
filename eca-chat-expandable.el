@@ -26,6 +26,7 @@
 (declare-function eca-chat--insert "eca-chat")
 (declare-function eca-chat--content-insertion-point "eca-chat")
 (declare-function eca-chat--ensure-empty-line-before "eca-chat")
+(declare-function eca-chat--fold-toggle "eca-chat-fold")
 (declare-function eca-chat--protect-non-prompt "eca-chat")
 
 ;;;; Macros
@@ -656,24 +657,28 @@ are used as `line-prefix' values, where `font-lock-face' is not rendered."
 
 (defun eca-chat-expandable-toggle-at-margin (event)
   "Expand or collapse the block whose chevron in the margin got EVENT.
-Top-level blocks show their chevron there, see
+Top-level blocks and folded tool calls show their chevron there, see
 `eca-chat-expandable-block-chevrons'.  Elsewhere, set point."
   (interactive "e")
   (let* ((posn (event-start event))
          (window (posn-window posn))
-         (pos (posn-point posn))
-         (ov (when (and (windowp window) pos)
-               (with-current-buffer (window-buffer window)
-                 (save-excursion
-                   (goto-char pos)
-                   (eca-chat--expandable-content-at-point))))))
-    (if-let* ((id (and ov (overlay-get ov 'eca-chat--expandable-content-id)))
-              (ov-content (overlay-get ov 'eca-chat--expandable-content-ov-content))
-              ((or (not (eca-chat--expandable-content-empty-p ov-content))
-                   (eca-chat--segments-children
-                    (overlay-get ov 'eca-chat--expandable-content-segments)))))
-        (with-current-buffer (window-buffer window)
-          (eca-chat--expandable-content-toggle id))
+         (pos (posn-point posn)))
+    (unless (and (windowp window) pos
+                 (with-current-buffer (window-buffer window)
+                   (cond
+                    ((when-let* ((head (get-char-property pos 'eca-chat--fold-head)))
+                       (eca-chat--fold-toggle head)
+                       t))
+                    ((when-let* ((ov (save-excursion
+                                       (goto-char pos)
+                                       (eca-chat--expandable-content-at-point)))
+                                 (id (overlay-get ov 'eca-chat--expandable-content-id))
+                                 (ov-content (overlay-get ov 'eca-chat--expandable-content-ov-content))
+                                 ((or (not (eca-chat--expandable-content-empty-p ov-content))
+                                      (eca-chat--segments-children
+                                       (overlay-get ov 'eca-chat--expandable-content-segments)))))
+                       (eca-chat--expandable-content-toggle id)
+                       t)))))
       (mouse-set-point event))))
 
 (defun eca-chat--expandable-plain-prefix (&optional label-prefix bar-face)
@@ -998,7 +1003,9 @@ known, starts right after the fence.  Show it otherwise."
                            (-first (lambda (ov)
                                      (and (= (overlay-start ov) (1+ fence))
                                           (overlay-get ov 'eca-chat--expandable-content-id)))
-                                   (overlays-in (1+ fence) (1+ fence))))))
+                                   (overlays-in (1+ fence) (1+ fence)))
+                           ;; The line of folded blocks stacks like them.
+                           (get-char-property (1+ fence) 'eca-chat--fold-head))))
            (hidden (-first (lambda (ov) (overlay-get ov 'eca-chat--expandable-stacked))
                            (overlays-in newline start)))
            (stack? (and lower
@@ -1015,16 +1022,20 @@ known, starts right after the fence.  Show it otherwise."
        ((and hidden (not stack?))
         (delete-overlay hidden))))))
 
+(defun eca-chat--expandable-block-before (pos)
+  "Return the label overlay of the block whose fence ends at POS, or nil."
+  (when (> pos (1+ (point-min)))
+    (let ((fence (1- pos)))
+      (-some (lambda (ov)
+               (and (= (overlay-end ov) fence)
+                    (overlay-get ov 'eca-chat--expandable-content-label)))
+             (overlays-in (1- fence) pos)))))
+
 (defun eca-chat--expandable-restack-before (pos &optional lower)
   "Hide or show the fence before POS, if a block ends with it.
 LOWER is the block starting at POS, when known."
-  (when (> pos (1+ (point-min)))
-    (let ((fence (1- pos)))
-      (when-let* ((upper (-some (lambda (ov)
-                                  (and (= (overlay-end ov) fence)
-                                       (overlay-get ov 'eca-chat--expandable-content-label)))
-                                (overlays-in (1- fence) pos))))
-        (eca-chat--expandable-restack-after upper lower)))))
+  (when-let* ((upper (eca-chat--expandable-block-before pos)))
+    (eca-chat--expandable-restack-after upper lower)))
 
 (defun eca-chat--expandable-restack (ov-label)
   "Hide or show the fences before and after the block OV-LABEL."

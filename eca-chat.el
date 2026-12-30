@@ -25,6 +25,7 @@
 (require 'eca-diff)
 (require 'eca-table)
 (require 'eca-chat-expandable)
+(require 'eca-chat-fold)
 (require 'eca-chat-context)
 (require 'eca-chat-image)
 (require 'eca-chat-dictation)
@@ -1611,6 +1612,14 @@ text.  A nil POS runs BODY unchanged."
                                  (if (= (cdr entry) ,p)
                                      (+ ,p delta)
                                    (overlay-end o))))))))))))
+
+(defun eca-chat--insert-before-block (pos text)
+  "Insert TEXT before the block at POS, preserving overlays and chat positions."
+  (eca-chat--with-overlays-pushed-past pos
+    (save-excursion
+      (goto-char pos)
+      (eca-chat--insert text)))
+  (eca-chat--shift-saved-positions (1+ pos) (length text)))
 
 (defun eca-chat--spinner-start (callback)
   "Start modeline spinner calling CALLBACK when updating.
@@ -3608,6 +3617,11 @@ characters as part of the URL."
          (eca-chat-image-toggle-size ov)
          t))
 
+      ;; the line of folded tool calls, before the buttons it hides
+      ((when-let* ((head (eca-chat--fold-at-point)))
+         (eca-chat--fold-toggle head)
+         t))
+
       ;; check it's an actionable text: point on a button, its padding
       ;; included, or right after one
       ((or (get-text-property (point) 'eca-button-on-action)
@@ -3657,6 +3671,11 @@ characters as part of the URL."
   "Expand tool call if point is at expandable content, or use default behavior."
   (interactive)
   (cond
+   ;; the line of folded tool calls
+   ((when-let* ((head (eca-chat--fold-at-point)))
+      (eca-chat--fold-toggle head)
+      t))
+
    ;; expandable toggle
    ((eca-chat--expandable-content-at-point)
     (eca-chat--allow-write
@@ -5440,14 +5459,22 @@ workspace ROOTS."
 (defun eca-chat--go-to-overlay (ov-key range-min range-max first?)
   "Navigate to overlay matching OV-KEY in RANGE-MIN..RANGE-MAX.
 When FIRST? is non-nil pick the first match, otherwise the last.
-Operates on the current buffer directly — callers pass range
-values from their own buffer, so switching to
-`eca-chat--get-last-buffer' would apply them to the wrong
-buffer when multiple sessions exist."
-  (let ((get-fn (if first? #'-first #'-last)))
-    (when-let* ((ov (funcall get-fn (-lambda (ov) (overlay-get ov ov-key))
-                             (overlays-in range-min range-max))))
-      (goto-char (overlay-start ov)))))
+Skips overlays whose start is invisible, such as blocks inside a
+closed fold.  Operates on the current buffer directly — callers
+pass range values from their own buffer, so switching to
+`eca-chat--get-last-buffer' would apply them to the wrong buffer
+when multiple sessions exist."
+  (let (best)
+    (dolist (ov (overlays-in range-min range-max))
+      (when (and (overlay-get ov ov-key)
+                 (not (invisible-p (get-char-property (overlay-start ov) 'invisible)))
+                 (or (not best)
+                     (if first?
+                         (< (overlay-start ov) (overlay-start best))
+                       (> (overlay-start ov) (overlay-start best)))))
+        (setq best ov)))
+    (when best
+      (goto-char (overlay-start best)))))
 
 (defun eca-chat--parse-unified-diff (diff-text)
   "Compatibility wrapper that delegates to `eca-diff-parse-unified-diff'.
@@ -6834,6 +6861,7 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                (overlay-put ov 'eca-chat--timestamp (float-time)))
              (eca-chat--paint-flag ov))
            (when at-point
+             (eca-chat--fold-split-after (eca-chat--expandable-block-end flag-content-id))
              (eca-chat--protect-non-prompt at-point)))))
       ("reasonStarted"
        (let ((id (plist-get content :id))
@@ -6991,6 +7019,8 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
            ;; the approval prompt we just rendered.  Set this AFTER the pcase dispatch
            ;; so that if rendering errors, the flag doesn't poison subsequent prepare
            ;; events (which would prevent the block from ever being created).
+           ;; Unfold before scrolling to the approval prompt below.
+           (eca-chat--fold-update content parent-tool-call-id)
            (when (and eca-chat-expand-pending-approval-tools manual?)
              (when parent-tool-call-id
                (eca-chat--expandable-content-toggle parent-tool-call-id t nil))
@@ -7218,6 +7248,8 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
        (unless parent-tool-call-id
          (eca-chat--insert-turn-usage content)))
       (_ nil))
+    (unless (string= content-type "toolCallRun")
+      (eca-chat--fold-update content parent-tool-call-id))
     (when approval-acted-on?
       (eca-chat--move-on-from-approval))
     ;; A flag positioned earlier in the history does not end the
@@ -7450,7 +7482,8 @@ Needed after inserting text above them, as they are plain numbers."
           (when-let* ((id (overlay-get o 'eca-chat--expandable-content-id)))
             (remhash id eca-chat-expandable--id->ov))
           (delete-overlay o)))
-      (delete-region start end))
+      (delete-region start end)
+      (eca-chat--fold-truncate start))
     ;; Like `eca-chat--mark-header', point at the end of the last
     ;; user message, where its response starts.
     (setq-local eca-chat--last-user-message-pos
@@ -8017,7 +8050,8 @@ refresh the prompt so this client does not stay stuck in answer mode."
   "Show the question prompt prefix while prompt text answers a question."
   (eca-chat--set-question-prompt-prefix
    (-any? (lambda (question) (plist-get question :allow-freeform))
-          eca-chat--pending-questions)))
+          eca-chat--pending-questions))
+  (eca-chat--fold-refresh-questions))
 
 (defun eca-chat--set-question-prompt-prefix (active)
   "Toggle the prompt prefix for question mode.
@@ -8451,10 +8485,15 @@ Just open if FORCE-OPEN? is non-nil."
   (interactive)
   (eca-assert-session-running (eca-session))
   (eca-chat--with-current-buffer (eca-chat--get-last-buffer (eca-session))
-    (unless (eca-chat--expandable-content-at-point-dwim)
-      (eca-chat-go-to-prev-expandable-block))
-    (when-let* ((ov (eca-chat--expandable-content-at-point-dwim)))
-      (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id) (when force-open? t) (not force-open?)))))
+    (unless (or (eca-chat--fold-at-point)
+                (eca-chat--expandable-content-at-point-dwim))
+      (let* ((start (point))
+             (block-pos (eca-chat-go-to-prev-expandable-block)))
+        (eca-chat--go-to-overlay 'eca-chat--fold-head (or block-pos (point-min)) start nil)))
+    (if-let* ((head (eca-chat--fold-at-point)))
+        (eca-chat--fold-toggle head force-open?)
+      (when-let* ((ov (eca-chat--expandable-content-at-point-dwim)))
+        (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id) (when force-open? t) (not force-open?))))))
 
 ;;;###autoload
 (defun eca-chat-expand-all-blocks ()
@@ -8466,7 +8505,8 @@ Just open if FORCE-OPEN? is non-nil."
            (-filter (lambda (ov) (overlay-get ov 'eca-chat--expandable-content-id))
                     (overlays-in (point-min) (point-max)))))
       (seq-doseq (ov expandable-overlays)
-        (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id) t nil)))))
+        (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id) t nil))
+      (eca-chat--fold-set-all t))))
 
 ;;;###autoload
 (defun eca-chat-collapse-all-blocks ()
@@ -8478,7 +8518,8 @@ Just open if FORCE-OPEN? is non-nil."
            (-filter (lambda (ov) (overlay-get ov 'eca-chat--expandable-content-id))
                     (overlays-in (point-min) (point-max)))))
       (seq-doseq (ov expandable-overlays)
-        (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id) t t)))))
+        (eca-chat--expandable-content-toggle (overlay-get ov 'eca-chat--expandable-content-id) t t))
+      (eca-chat--fold-set-all nil))))
 
 ;;;###autoload
 (defun eca-chat-add-context-to-system-prompt ()
