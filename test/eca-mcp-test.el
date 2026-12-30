@@ -450,17 +450,22 @@ With ROW-ONLY, of its row only."
        (expect (eca-mcp-test--actions "a-running" t)
                :to-equal '(stop disable)))))
 
-  (it "puts thin lines between rows in graphic frames only"
-    (let ((spacer-face (get-text-property 0 'face eca-mcp--spacer)))
-      (eca-mcp-test--with-tab
-       (list '(:type "mcp" :name "a" :status "running")
-             '(:type "mcp" :name "b" :status "stopped"))
-       (lambda (session)
-         (expect (text-property-any (point-min) (point-max) 'face spacer-face)
-                 :to-be nil)
-         (spy-on 'eca-mcp--graphic-p :and-return-value t)
-         (eca-settings-refresh-tab "mcps" session)
-         (expect (text-property-any (point-min) (point-max) 'face spacer-face)
+  (it "spaces button rows via line-spacing in graphic frames without scaled-font spacers"
+    (eca-mcp-test--with-tab
+     (list '(:type "mcp" :name "a" :status "running")
+           '(:type "mcp" :name "b" :status "stopped"))
+     (lambda (session)
+       (expect (text-property-any (point-min) (point-max) 'line-spacing eca-mcp--row-spacing)
+               :to-be nil)
+       (spy-on 'eca-mcp--graphic-p :and-return-value t)
+       (eca-settings-refresh-tab "mcps" session)
+       (expect (text-property-any (point-min) (point-max) 'line-spacing eca-mcp--row-spacing)
+               :to-be-truthy)
+       (expect (text-property-any (point-min) (point-max) 'face '(:height 0.3))
+               :to-be nil)
+       (let ((pos (text-property-not-all (point-min) (point-max) 'eca-button-pill nil)))
+         (expect pos :to-be-truthy)
+         (expect (memq 'eca-mcp--pill-gap-face (get-text-property pos 'face))
                  :to-be-truthy)))))
 
   (it "counts the servers in each state"

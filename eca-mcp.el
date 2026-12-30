@@ -486,12 +486,53 @@ in the config and restarts the MCP server, see `mcp/updateServer'."
 (defconst eca-mcp--config-width 7
   "Columns of the labels of the config buttons, Enable and Disable.")
 
-(defconst eca-mcp--spacer
-  (propertize "\n" 'face '(:height 0.3) 'font-lock-face '(:height 0.3))
-  "A thin line between rows, so that their buttons don't merge in a bar.
-The background of a button also fills `line-spacing', so graphic
-frames need a line between them.  Terminals get none, as they can't
-draw a thinner line.")
+(defconst eca-mcp--row-spacing 0.3
+  "Extra `line-spacing' after rows containing buttons in graphic frames.
+Combined with `eca-mcp--pill-gap-face' (a vertical box matching the
+default background), this separates stacked button pills cleanly
+without inserting a scaled-font spacer line that would open a tiny
+font and bloat display-wide glyph matrices.")
+
+(defface eca-mcp--pill-gap-face
+  '((t nil))
+  "Internal face adding a vertical background-colored border to MCP pills."
+  :group 'eca)
+
+(defvar eca-mcp--pill-gap-registered nil
+  "Non-nil once theme hooks refresh `eca-mcp--pill-gap-face'.")
+
+(defun eca-mcp--refresh-pill-gap-face (&rest _)
+  "Sync `eca-mcp--pill-gap-face' with the current default background."
+  (let ((bg (face-background 'default nil t)))
+    (set-face-attribute
+     'eca-mcp--pill-gap-face nil
+     :box (when (and (stringp bg)
+                     (not (string-prefix-p "unspecified" bg)))
+            (list :line-width (cons -1 -4) :color bg)))))
+
+(defun eca-mcp--ensure-pill-gap-face ()
+  "Ensure `eca-mcp--pill-gap-face' is initialized and tracks theme changes."
+  (unless eca-mcp--pill-gap-registered
+    (setq eca-mcp--pill-gap-registered t)
+    (if (>= emacs-major-version 29)
+        (progn
+          (add-hook 'enable-theme-functions #'eca-mcp--refresh-pill-gap-face)
+          (add-hook 'disable-theme-functions #'eca-mcp--refresh-pill-gap-face))
+      (advice-add 'enable-theme :after #'eca-mcp--refresh-pill-gap-face)
+      (advice-add 'disable-theme :after #'eca-mcp--refresh-pill-gap-face)))
+  (eca-mcp--refresh-pill-gap-face))
+
+(defun eca-mcp--apply-pill-spacing ()
+  "Add `eca-mcp--row-spacing' to the newline of every line with a button pill."
+  (save-excursion
+    (goto-char (point-min))
+    (while (not (eobp))
+      (let ((bol (line-beginning-position))
+            (eol (line-end-position)))
+        (when (and (< eol (point-max))
+                   (text-property-not-all bol eol 'eca-button-pill nil))
+          (put-text-property eol (1+ eol) 'line-spacing eca-mcp--row-spacing)))
+      (forward-line 1))))
 
 (defun eca-mcp--face (text face)
   "Return TEXT in FACE, shown with or without `font-lock-mode'."
@@ -522,14 +563,19 @@ text before it."
 LABEL is centered in WIDTH columns, `eca-mcp--config-width' by
 default.  HELP shows on hover.  ACTION names it, in its
 `eca-mcp-action' property.  Its keymap inherits KEYMAP."
-  (let ((button (eca-buttonize
-                 keymap
-                 (propertize (eca-mcp--center label
-                                              (or width eca-mcp--config-width))
-                             'font-lock-face face)
-                 callback)))
+  (eca-mcp--ensure-pill-gap-face)
+  (let* ((button (eca-buttonize
+                  keymap
+                  (propertize (eca-mcp--center label
+                                               (or width eca-mcp--config-width))
+                              'font-lock-face face)
+                  callback))
+         (pill-face (get-text-property 0 'face button))
+         (merged-face (list 'eca-mcp--pill-gap-face pill-face)))
     (add-text-properties 0 (length button)
-                         (append (when help (list 'help-echo help))
+                         (append (list 'face merged-face
+                                       'font-lock-face merged-face)
+                                 (when help (list 'help-echo help))
                                  (when action (list 'eca-mcp-action action)))
                          button)
     button))
@@ -863,8 +909,6 @@ summary."
     (put-text-property start (point) 'eca-mcp-row name)
     (when expanded
       (eca-mcp--render-details session server state layout keymap))
-    (when (plist-get layout :graphic)
-      (insert eca-mcp--spacer))
     (put-text-property start (point) 'eca-mcp-server name)
     (eca-mcp--fill-keymap start (point) eca-mcp--row-map)))
 
@@ -1300,7 +1344,9 @@ names."
               "\n")
       (dolist (server builtins)
         (eca-mcp--render-row session server layout keymap)))
-    (eca-mcp--render-footer width)))
+    (eca-mcp--render-footer width)
+    (when graphic
+      (eca-mcp--apply-pill-spacing))))
 
 (defun eca-mcp--render-server-details (session buffer)
   "Render the MCPs tab of SESSION into BUFFER.
