@@ -2042,6 +2042,48 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
             (expect buffer-undo-list :to-be nil))
         (kill-buffer buf)))))
 
+(describe "programmatic chat edits and undo"
+  (it "disables undo recording during programmatic inserts and expandable updates"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (observed nil))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (buffer-enable-undo)
+            (setq buffer-undo-list nil)
+            (add-hook 'after-change-functions
+                      (lambda (_beg _end _len) (push buffer-undo-list observed))
+                      nil t)
+            (eca-chat--add-expandable-content "b1" "Label 1" "Body 1")
+            (eca-chat--expandable-content-toggle "b1" t nil)
+            (eca-chat--update-expandable-content "b1" "Label 2" "Body 2")
+            (eca-chat--expandable-content-toggle "b1" t t)
+            (expect observed :to-be-truthy)
+            (expect (cl-every (lambda (v) (eq v t)) observed) :to-be-truthy)
+            (expect buffer-undo-list :to-be nil))
+        (kill-buffer buf))))
+
+  (it "preserves user prompt undo and respects disabled undo"
+    (let ((buf (eca-chat-test--make-prompt-buffer "")))
+      (unwind-protect
+          (with-current-buffer buf
+            (buffer-enable-undo)
+            (setq buffer-undo-list nil)
+            (save-excursion
+              (goto-char (eca-chat--content-insertion-point))
+              (eca-chat--insert "assistant text\n"))
+            (goto-char (point-max))
+            (insert "typed")
+            (undo-boundary)
+            (undo-only 1)
+            (expect (eca-chat-test--prompt-text buf) :to-equal "")
+            ;; Keep undo disabled when explicitly turned off.
+            (buffer-disable-undo)
+            (save-excursion
+              (goto-char (eca-chat--content-insertion-point))
+              (eca-chat--insert "more\n"))
+            (expect buffer-undo-list :to-be t))
+        (kill-buffer buf)))))
+
 (describe "eca-chat completion trigger detection"
   (it "triggers context completion when a char like ( precedes @"
     (let ((eca-chat--id "chat-123")
@@ -6399,7 +6441,23 @@ The prefix is returned without its text properties."
       (eca-chat--expandable-text-replace text "z")
       (expect (eca-chat--expandable-text-string text) :to-equal "z")
       (eca-chat--expandable-text-replace text nil)
-      (expect (eca-chat--expandable-text-empty-p text) :to-be-truthy))))
+      (expect (eca-chat--expandable-text-empty-p text) :to-be-truthy)))
+
+  (it "evaluates a lazy builder once on first read and skips replaced ones"
+    (let* ((calls 0)
+           (replaced-calls 0)
+           (text (eca-chat--expandable-text-create
+                  (lambda () (cl-incf replaced-calls) "old"))))
+      (expect (eca-chat--expandable-text-empty-p text) :not :to-be-truthy)
+      (expect replaced-calls :to-equal 0)
+      (eca-chat--expandable-text-replace
+       text (lambda () (cl-incf calls) "built"))
+      (expect replaced-calls :to-equal 0)
+      (expect calls :to-equal 0)
+      (expect (eca-chat--expandable-text-string text) :to-equal "built")
+      (expect (eca-chat--expandable-text-string text) :to-equal "built")
+      (expect (eca-chat--expandable-text-length text) :to-equal 5)
+      (expect calls :to-equal 1))))
 
 (describe "streaming expandable block content (#337)"
 
@@ -7078,6 +7136,114 @@ bound to FONTIFY-MARKDOWN."
     (let ((eca-chat-tool-call-fontify-markdown nil))
       (expect (eca-chat--tool-call-code "x" "nope" 'eca-chat-test--no-such-mode)
               :to-equal "x"))))
+
+(describe "lazy tool call body fontification"
+
+  (it "defers eca-chat--fontify-code for collapsed fileChange calls until expanded"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session))
+          (eca-chat-tool-call-fontify-markdown nil)
+          (eca-chat-shrink-called-tools t)
+          (details '(:type "fileChange" :path "/tmp/a.el"
+                     :diff "-old\n+new" :linesAdded 1 :linesRemoved 1)))
+      (spy-on 'eca-chat--fontify-code :and-call-through)
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (dolist (type '("toolCallRun" "toolCallRunning" "toolCalled"))
+              (eca-chat--render-content
+               session buf "assistant"
+               (plist-put (eca-chat-test--tool-call-content type "fc-1")
+                          :details details)
+               nil))
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 0)
+            (eca-chat--expandable-content-toggle "fc-1" t nil)
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 1)
+            (let* ((ov (eca-chat-test--block-ov-content "fc-1"))
+                   (shown (buffer-substring (overlay-start ov) (overlay-end ov)))
+                   (added (string-search "+new" shown)))
+              (expect added :to-be-truthy)
+              (expect (get-text-property added 'font-lock-face shown) :to-be-truthy))
+            ;; Re-opening reuses the cached fontified string.
+            (eca-chat--expandable-content-toggle "fc-1" t t)
+            (eca-chat--expandable-content-toggle "fc-1" t nil)
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 1))
+        (eca-chat--tool-call-elapsed-stop-all)
+        (kill-buffer buf))))
+
+  (it "defers eca-chat--fontify-code for collapsed jsonOutputs calls until expanded"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session))
+          (eca-chat-tool-call-fontify-markdown nil)
+          (eca-chat-shrink-called-tools t))
+      (spy-on 'eca-chat--fontify-code :and-call-through)
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat--render-content
+             session buf "assistant"
+             (plist-put (eca-chat-test--tool-call-content "toolCalled" "js-1")
+                        :details '(:type "jsonOutputs" :jsons ("{\"a\": 1}")))
+             nil)
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 0)
+            (eca-chat--expandable-content-toggle "js-1" t nil)
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 1)
+            (let* ((ov (eca-chat-test--block-ov-content "js-1"))
+                   (shown (buffer-substring (overlay-start ov) (overlay-end ov)))
+                   (key (string-search "\"a\"" shown)))
+              (expect key :to-be-truthy)
+              (expect (get-text-property key 'font-lock-face shown) :to-be-truthy)))
+        (kill-buffer buf))))
+
+  (it "does not re-fontify when shrinking an open tool call on completion"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session))
+          (eca-chat-tool-call-fontify-markdown nil)
+          (eca-chat-expand-pending-approval-tools t)
+          (eca-chat-shrink-called-tools t)
+          (details '(:type "fileChange" :path "/tmp/a.el"
+                     :diff "-old\n+new" :linesAdded 1 :linesRemoved 1)))
+      (spy-on 'eca-chat--fontify-code :and-call-through)
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat--render-content
+             session buf "assistant"
+             (plist-put (eca-chat-test--tool-call-content "toolCallRun" "fc-2" t)
+                        :details details)
+             nil)
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 1)
+            (eca-chat--render-content
+             session buf "assistant"
+             (plist-put (eca-chat-test--tool-call-content "toolCalled" "fc-2")
+                        :details details)
+             nil)
+            ;; Shrunk before rendering final body, so no second fontify yet.
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 1)
+            (eca-chat--expandable-content-toggle "fc-2" t nil)
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 2))
+        (eca-chat--tool-call-elapsed-stop-all)
+        (kill-buffer buf))))
+
+  (it "defers fontification of collapsed nested tool calls inside an open subagent"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session))
+          (eca-chat-tool-call-fontify-markdown nil)
+          (eca-chat-shrink-called-tools t))
+      (spy-on 'eca-chat--fontify-code :and-call-through)
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--subagent-block "sub-1")
+            (eca-chat--expandable-content-toggle "sub-1" t nil)
+            (eca-chat--render-content
+             session buf "assistant"
+             (plist-put (eca-chat-test--tool-call-content "toolCalled" "child-1")
+                        :details '(:type "fileChange" :path "/tmp/a.el"
+                                   :diff "-old\n+new" :linesAdded 1 :linesRemoved 1))
+             nil "sub-1")
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 0)
+            (eca-chat--expandable-content-toggle "child-1" t nil)
+            (expect 'eca-chat--fontify-code :to-have-been-called-times 1)
+            (expect (eca-chat-test--block-shown "child-1")
+                    :to-match (regexp-quote "-old\n+new")))
+        (kill-buffer buf)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Tool call status symbols
