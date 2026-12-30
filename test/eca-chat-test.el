@@ -4626,8 +4626,8 @@ QUESTION is a pending question plist, or (:tool-call-id ID)."
               (page (tool "toolCalled" "a") (tool "toolCallPrepare" "b"))
               (page '(:role "assistant" :content (:type "text" :text "before"))
                     (tool "toolCallPrepare" "a")))
-            (expect (eca-chat-test--block-start buf "a") :to-be-less-than
-                    (eca-chat-test--block-start buf "b"))
+            (expect (eca-chat-test--history-text buf) :to-match "^before$")
+            (expect (eca-chat-test--expandable-ids buf) :to-equal '("a" "b"))
             (dolist (id '("a" "b"))
               (goto-char (eca-chat-test--block-start buf id))
               (expect (looking-at-p "Called tool:") :to-be-truthy)))
