@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bugfix: loading older messages could hide parts of the chat or fail when a tool call and its result were on different pages.
 - Set `eca-chat-show-tool-call-status-symbols` to show status symbols alongside colored tool call bars and in background job buttons.
 - Show how long the current chat status has been displayed. The spinner keeps ticking while you work in another buffer without clearing prompt undo history. Tool calls that ran for less than a second no longer show `0s`.
 - Bugfix: bursts of messages from the server could freeze Emacs for seconds. The process filter no longer copies the rest of the batch for each message it reads.

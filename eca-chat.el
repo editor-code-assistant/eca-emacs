@@ -6876,7 +6876,10 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
              (eca-chat--render-task-widget t))
          (when-let* ((id (plist-get content :id))
                      (name (plist-get content :name))
-                     (server (plist-get content :server)))
+                     (server (plist-get content :server))
+                     ;; A newer page may already show the result of this call.
+                     ((not (and eca-chat--insertion-point-override
+                                (eca-chat--get-expandable-content id)))))
            (let* ((argsText (plist-get content :argumentsText))
                   (details (plist-get content :details))
                   (subagent? (string= "subagent" (plist-get details :type)))

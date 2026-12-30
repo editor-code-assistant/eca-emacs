@@ -4607,6 +4607,28 @@ QUESTION is a pending question plist, or (:tool-call-id ID)."
                         :to-match "\\`\\(You\\|Thi\\)")))
           (kill-buffer buf)))))
 
+  (it "keeps completed tools when their prepares arrive on older pages"
+    (let ((buf (eca-chat-test--make-render-buffer))
+          (session (make-eca--session)))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (setq-local eca-chat--history-before-cursor "older")
+            (cl-labels ((tool (type id)
+                          (list :role "assistant" :content (eca-chat-test--tool-call-content type id)))
+                        (page (&rest items)
+                          (eca-chat--render-history-contents session buf items)
+                          (eca-chat--refresh-load-older-control)))
+              (page (tool "toolCalled" "b"))
+              (page (tool "toolCalled" "a") (tool "toolCallPrepare" "b"))
+              (page '(:role "assistant" :content (:type "text" :text "before"))
+                    (tool "toolCallPrepare" "a")))
+            (expect (eca-chat-test--block-start buf "a") :to-be-less-than
+                    (eca-chat-test--block-start buf "b"))
+            (dolist (id '("a" "b"))
+              (goto-char (eca-chat-test--block-start buf id))
+              (expect (looking-at-p "Called tool:") :to-be-truthy)))
+        (kill-buffer buf))))
+
   (it "keeps the start of the live answer when it aligns a table of the page"
     (let ((buf (eca-chat-test--make-live-render-buffer ""))
           (session (make-eca--session))
