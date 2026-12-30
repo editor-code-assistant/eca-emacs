@@ -370,6 +370,24 @@ The returned timers are never activated."
         (when (buffer-live-p chat)
           (kill-buffer chat)))))
 
+  (it "refreshes only the loading chat's mode line when another buffer is current"
+    (let* ((session (make-eca--session))
+           (chat (eca-chat-test--make-tab-chat session "A"))
+           updates)
+      (unwind-protect
+          (let ((tick (with-current-buffer chat
+                        (let ((timers (eca-chat-test--capture-timers
+                                       (lambda () (eca-chat--set-chat-loading session t)))))
+                          (cl-find eca-chat--modeline-timer timers :key #'cadddr)))))
+            (spy-on 'eca-chat--force-tab-line-update)
+            (spy-on 'force-mode-line-update :and-call-fake
+                    (lambda (&rest args) (push (cons (current-buffer) args) updates)))
+            (with-temp-buffer
+              (eca-chat-test--run-timer tick))
+            (expect updates :to-equal (list (list chat)))
+            (expect 'eca-chat--force-tab-line-update :not :to-have-been-called))
+        (kill-buffer chat))))
+
   (it "updates the cached tab list after registration and removal"
     (let ((session (make-eca--session)) a b)
       (spy-on 'eca-session :and-return-value session)

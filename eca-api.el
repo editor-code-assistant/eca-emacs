@@ -51,6 +51,18 @@
                       (json-false nil))
                   (json-read)))))
 
+(defun eca-api--json-read-string (string)
+  "Read JSON from STRING as a plist."
+  (if (fboundp 'json-parse-string)
+      (json-parse-string string
+                         :object-type 'plist
+                         :null-object nil
+                         :false-object nil)
+    (let ((json-array-type 'vector)
+          (json-object-type 'plist)
+          (json-false nil))
+      (json-read-from-string string))))
+
 (defmacro eca-api--json-serialize (params)
   "Deserialize PARAMS as json."
   (if (fboundp 'json-serialize)
