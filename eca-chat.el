@@ -478,11 +478,28 @@ Set this to nil if typing in large ECA chat buffers is slow."
   :type 'boolean
   :group 'eca)
 
+(defcustom eca-chat-bidi-paragraph-direction 'left-to-right
+  "Base direction of the paragraphs of ECA chats.
+The value of `bidi-paragraph-direction' in chat buffers.  When nil,
+Emacs finds the direction of each paragraph from its text, which
+makes it redraw the whole window for each character typed in the
+prompt.  Text in a right-to-left script is still shown right to left
+within a line in any case.  Takes effect in new chats."
+  :type '(choice (const :tag "Left to right" left-to-right)
+                 (const :tag "Right to left" right-to-left)
+                 (const :tag "From the text of each paragraph" nil))
+  :group 'eca)
+
 (defun eca-chat--apply-markdown-markup-visibility ()
   "Apply `eca-chat-hide-markdown-markup' in current buffer."
   (if eca-chat-hide-markdown-markup
       (add-to-invisibility-spec 'markdown-markup)
     (remove-from-invisibility-spec 'markdown-markup)))
+
+(defvar jit-lock-start)
+(defvar jit-lock-end)
+(defvar font-lock-beg)
+(defvar font-lock-end)
 
 (defvar-local eca-chat--syntax-propertize-function nil
   "Original syntax propertizer wrapped by ECA chat.")
@@ -502,6 +519,15 @@ BUFFER until the first look, and is nil outside of a pass, see
     (if-let* ((prompt-start (eca-chat--prompt-area-start-point)))
         (min end prompt-start)
       end)))
+
+(defun eca-chat--in-prompt (pos)
+  "Return the start of the prompt field when POS is in it.
+Only when `eca-chat-fontify-prompt' is non-nil: the prompt is then
+Markdown of its own, which the text above it, from the chat or the
+prompt area, takes no part in."
+  (when eca-chat-fontify-prompt
+    (when-let* ((start (eca-chat--prompt-field-start-point)))
+      (and (>= pos start) start))))
 
 (defvar-local eca-chat--turn-header nil
   "Marker at the header of the last user message of the chat.
@@ -558,42 +584,105 @@ pair with one of a later turn, making the text between them code."
       (when eca-chat--code-spans
         (setq eca-chat--code-spans (list (car eca-chat--code-spans)))))))
 
+(defvar eca-chat--previous-block-limit nil
+  "Where `markdown-find-previous-block' stops looking back, or nil.")
+
 (defun eca-chat--find-previous-block-a (orig)
   "Look for a code fence left open in the turn of point only.
 ORIG is `markdown-find-previous-block'.  It scans the text properties
 back to the beginning of the chat, for each chunk streamed in and each
 character typed in the prompt (#333), while a fence never spans a user
-message header.
+message header.  In the prompt, it looks in the prompt only.
 
-Narrow this search only, not all of markdown's propertizing: Emacs has
+Bound the search only, not all of markdown's propertizing: Emacs has
 a single `syntax-ppss' cache for narrowed buffers, the one of the last
 narrowing.  `eca-chat--fontify-region' narrows too, so each of them
-would drop the cache of the other and parse the whole turn again."
-  (let ((turn-start (and (derived-mode-p 'eca-chat-mode)
-                         (eca-chat--turn-start (point)))))
-    (save-restriction
-      (when turn-start
-        (narrow-to-region turn-start (point-max)))
-      (funcall orig))))
+would drop the cache of the other and parse the whole turn again.
+And don't narrow to bound it: a narrowing in a command, even undone,
+makes the next redisplay draw the whole window again, instead of only
+the line typed in, see `eca-chat--find-previous-prop-a'."
+  (let ((eca-chat--previous-block-limit
+         (and (derived-mode-p 'eca-chat-mode)
+              (or (eca-chat--in-prompt (point))
+                  (eca-chat--turn-start (point))))))
+    (funcall orig)))
+
+(defun eca-chat--find-previous-prop-a (orig prop &rest args)
+  "Look for PROP back to `eca-chat--previous-block-limit' at most.
+ORIG is `markdown-find-previous-prop', called with PROP and ARGS.
+Find what it finds narrowed to the limit: nothing before it."
+  (let ((limit eca-chat--previous-block-limit))
+    (if (not limit)
+        (apply orig prop args)
+      (let ((lim (if (car args) (max (car args) limit) limit)))
+        (when (>= (point) lim)
+          (when-let* ((found (apply orig prop lim (cdr args))))
+            (and (>= (car found) lim) found)))))))
 
 (advice-add 'markdown-find-previous-block :around
             #'eca-chat--find-previous-block-a)
+(when (fboundp 'markdown-find-previous-prop)
+  (advice-add 'markdown-find-previous-prop :around
+              #'eca-chat--find-previous-prop-a))
+
+(defun eca-chat--extend-syntax-region (beg end prompt-start)
+  "Extend BEG to END for Markdown, stopping at PROMPT-START if non-nil."
+  (when-let* ((region (markdown-syntax-propertize-extend-region beg end)))
+    (if (not prompt-start)
+        region
+      (let ((start (max prompt-start (car region))))
+        ;; A no-op extension would make syntax-propertize retry forever.
+        (unless (and (= start beg) (= (cdr region) end))
+          (cons start (cdr region)))))))
+
+(defun eca-chat--refontify-prompt-after-change (beg end old-len prompt-start)
+  "Refontify only the edit from BEG to END, previously OLD-LEN characters.
+Changing properties above the edit forces a full window redraw.  Defer
+refontification from PROMPT-START until typing pauses, using jit-lock's
+context timer."
+  ;; Markdown propertizes here when text at the end gets deleted, as
+  ;; `syntax-propertize' wouldn't.
+  (when (and (> old-len 0) (= end (point-max))
+             (fboundp 'markdown-syntax-propertize))
+    (let ((region (or (eca-chat--extend-syntax-region beg end prompt-start)
+                      (cons beg end))))
+      (save-match-data
+        (markdown-syntax-propertize (car region) (cdr region)))))
+  (setq jit-lock-start beg
+        jit-lock-end end
+        jit-lock-context-unfontify-pos
+        (min jit-lock-context-unfontify-pos prompt-start)))
 
 (defun eca-chat--font-lock-extend-region-function (beg end old-len)
-  "Extend Markdown font-lock region from BEG to END with OLD-LEN."
+  "Extend Markdown font-lock region from BEG to END with OLD-LEN.
+In the prompt, refontify the change only, see
+`eca-chat--refontify-prompt-after-change'."
   (when (fboundp 'markdown-font-lock-extend-region-function)
-    (if eca-chat-fontify-prompt
-        (markdown-font-lock-extend-region-function beg end old-len)
-      (let ((fontify-end (eca-chat--fontification-history-end end)))
-        (when (< beg fontify-end)
-          (markdown-font-lock-extend-region-function
-           beg fontify-end old-len))))))
+    (if (not eca-chat-fontify-prompt)
+        (let ((fontify-end (eca-chat--fontification-history-end end)))
+          (when (< beg fontify-end)
+            (markdown-font-lock-extend-region-function beg fontify-end old-len)))
+      (if-let* ((start (and jit-lock-context-unfontify-pos
+                            (eca-chat--in-prompt beg))))
+          (eca-chat--refontify-prompt-after-change beg end old-len start)
+        (markdown-font-lock-extend-region-function beg end old-len)))))
+
+(defun eca-chat--font-lock-extend-region ()
+  "Extend the font-lock region to whole Markdown blocks.
+Like `markdown-font-lock-extend-region', but not from the prompt back
+into the text above it."
+  (when-let* ((region (eca-chat--extend-syntax-region
+                       font-lock-beg font-lock-end
+                       (eca-chat--in-prompt font-lock-beg))))
+    (setq font-lock-beg (car region)
+          font-lock-end (cdr region))
+    t))
 
 (defun eca-chat--syntax-propertize-extend-region-function (beg end)
   "Extend Markdown syntax region from BEG to END, respecting prompt."
   (when (fboundp 'markdown-syntax-propertize-extend-region)
     (if eca-chat-fontify-prompt
-        (markdown-syntax-propertize-extend-region beg end)
+        (eca-chat--extend-syntax-region beg end (eca-chat--in-prompt beg))
       (if-let* ((prompt-start (eca-chat--prompt-area-start-point)))
           (when (<= end prompt-start)
             (save-restriction
@@ -630,6 +719,12 @@ defer the fontification."
                #'markdown-font-lock-extend-region-function t)
   (add-hook 'jit-lock-after-change-extend-region-functions
             #'eca-chat--font-lock-extend-region-function t t)
+  (when (memq #'markdown-font-lock-extend-region
+              font-lock-extend-region-functions)
+    (remove-hook 'font-lock-extend-region-functions
+                 #'markdown-font-lock-extend-region t)
+    (add-hook 'font-lock-extend-region-functions
+              #'eca-chat--font-lock-extend-region t t))
   ;; Before `jit-lock-function', added once font-lock gets enabled.
   (add-hook 'fontification-functions #'eca-chat--fontify-chunk -50 t)
   (setq-local font-lock-fontify-region-function #'eca-chat--fontify-region))
@@ -5008,6 +5103,12 @@ paragraph again for each of its chunks, hanging Emacs (#357)."
                   (error (funcall fontify pos next))))
             (funcall fontify pos next)))
         (setq pos next)))
+    ;; Told of text refontified before BEG, jit-lock has it drawn
+    ;; again, along with the whole window.  In the prompt, the context
+    ;; refontification draws it once typing pauses instead, see
+    ;; `eca-chat--refontify-prompt-after-change'.
+    (when (and jit-lock-context-unfontify-pos (eca-chat--in-prompt beg))
+      (setq done-beg (max done-beg beg)))
     `(jit-lock-bounds ,done-beg . ,done-end)))
 
 (defun eca-chat--font-lock-ensure (beg end)
@@ -5660,6 +5761,7 @@ CHILD, NAME, DOCSTRING and BODY are passed down."
   ;; visual-line-mode wraps all lines including tables, breaking their layout.
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
+  (setq-local bidi-paragraph-direction eca-chat-bidi-paragraph-direction)
   ;; Top-level blocks show their chevron in the left margin, like
   ;; `outline-minor-mode' shows its buttons in margins.  The fringe
   ;; goes between the margin and the text, also where it goes outside

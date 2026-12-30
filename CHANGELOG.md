@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Typing in the chat prompt now refontifies only the edited text as you type and updates the rest of the prompt (such as closing a code fence or multiline emphasis) once typing pauses. Open-fence scans no longer narrow the buffer, and `eca-chat-bidi-paragraph-direction` (default `left-to-right`) avoids full-window redraws per keystroke; set it to `nil` to infer paragraph direction from text.
 - Bugfix: loading older messages could hide parts of the chat or fail when a tool call and its result were on different pages.
 - Set `eca-chat-show-tool-call-status-symbols` to show status symbols alongside colored tool call bars and in background job buttons.
 - Show how long the current chat status has been displayed. The spinner keeps ticking while you work in another buffer without clearing prompt undo history. Tool calls that ran for less than a second no longer show `0s`.

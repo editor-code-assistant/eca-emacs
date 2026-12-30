@@ -2857,7 +2857,7 @@ ROOTS are the workspace roots."
                     :not :to-have-been-called))
         (kill-buffer buf))))
 
-  (it "only narrows the look for an open fence to the turn"
+  (it "limits fence scans to the current turn without narrowing"
     (with-temp-buffer
       (let ((eca--chat-init-session (make-eca--session))
             (eca--chat-init-skip-welcome t)
@@ -2880,21 +2880,33 @@ ROOTS are the workspace roots."
           (syntax-propertize (point-max))
           (spy-on 'markdown-find-previous-prop :and-call-fake
                   (lambda (&rest _)
-                    (push (point-min) fence-scans)
+                    (push (cons (point-min) eca-chat--previous-block-limit)
+                          fence-scans)
                     nil))
           ;; It calls `syntax-ppss', whose cache for narrowed buffers is
           ;; the one of `eca-chat--fontify-region'.
           (spy-on 'markdown-syntax-propertize-comments :and-call-fake
                   (lambda (&rest _) (push (point-min) other-scans)))
           (funcall syntax-propertize-function beg (point-max))
-          (expect (delete-dups fence-scans) :to-equal (list header))
+          (expect (delete-dups fence-scans) :to-equal (list (cons 1 header)))
           (expect other-scans :to-equal (list 1))
           ;; Markdown calls it directly on edits at the end of the
           ;; buffer, as when typing in the prompt (#333).
           (setq fence-scans nil)
           (markdown-syntax-propertize beg (point-max))
-          (expect (delete-dups fence-scans) :to-equal (list header))
+          (expect (delete-dups fence-scans) :to-equal (list (cons 1 header)))
           (expect (point-min) :to-be 1)))))
+
+  (it "ignores a fence immediately before the turn unless unbounded"
+    (with-temp-buffer
+      (insert (propertize "```\n" 'eca-chat-test-fence t))
+      (let ((limit (point)))
+        (insert "turn\n```\n")
+        (let ((eca-chat--previous-block-limit limit))
+          (expect (markdown-find-previous-prop 'eca-chat-test-fence) :to-be nil))
+        (let ((eca-chat--previous-block-limit nil))
+          (expect (car (markdown-find-previous-prop 'eca-chat-test-fence))
+                  :to-be (1- limit))))))
 
   (it "leaves other markdown buffers alone"
     (with-temp-buffer
@@ -3220,6 +3232,93 @@ COLORS is a list of the cubes and prompt colors of the logo."
                       (car colors)
                     (cadr colors)))))
        ,@body)))
+
+(defvar font-lock-beg)
+(defvar font-lock-end)
+
+(defmacro eca-chat-test--with-fontified-chat (&rest body)
+  "Run BODY at the end of a fontified chat with history."
+  (declare (indent 0))
+  `(with-temp-buffer
+     (rename-buffer "eca-chat-typing-test" t) ; font-lock skips hidden buffers
+     (let ((eca--chat-init-session (make-eca--session))
+           (eca--chat-init-skip-welcome t))
+       (eca-chat-mode))
+     (eca-chat-test--insert-history
+      "An `answer` with **bold**\n\n" '(header . "You  12:00\n")
+      "A reply\n\n```elisp\n(code)\n```\n\nEnd\n")
+     (let ((noninteractive nil)) (font-lock-mode 1))
+     (font-lock-ensure)
+     (goto-char (point-max))
+     ,@body))
+
+(defun eca-chat-test--type (text &optional pause)
+  "Insert TEXT char-by-char; run deferred pass when PAUSE is non-nil."
+  (dolist (char (string-to-list text))
+    (insert char)
+    (jit-lock-fontify-now (point-min) (point-max)))
+  (when pause
+    (jit-lock-context-fontify)
+    (jit-lock-fontify-now (point-min) (point-max))))
+
+(defun eca-chat-test--text-and-props (beg end)
+  "Return text and intervals between BEG and END (Emacs 28-safe)."
+  (let ((s (buffer-substring beg end)))
+    (list (substring-no-properties s) (object-intervals s))))
+
+(describe "eca-chat typing in the prompt"
+  (it "invalidates only the edit and matches full fontification after pause"
+    (eca-chat-test--with-fontified-chat
+      (let ((start (eca-chat--prompt-field-start-point)))
+        (eca-chat-test--type "Some **bold**\nand `co")
+        (let ((before (point)))
+          (insert "d")
+          (expect (text-property-any (point-min) before 'fontified nil) :to-be nil)
+          (expect (get-text-property before 'fontified) :to-be nil)
+          (expect jit-lock-context-unfontify-pos :to-be start))
+        (eca-chat-test--type "e`\n\n```elisp\n(defun f ())\n```\n" t)
+        (let ((typed (eca-chat-test--text-and-props start (point-max))))
+          (expect (text-property-not-all start (point-max) 'face nil) :to-be-truthy)
+          (font-lock-flush)
+          (font-lock-ensure)
+          (expect typed :to-equal
+                  (eca-chat-test--text-and-props start (point-max)))))))
+
+  (it "preserves history properties even with an unclosed prompt fence"
+    (eca-chat-test--with-fontified-chat
+      (let* ((start (eca-chat--prompt-field-start-point))
+             (history (eca-chat-test--text-and-props (point-min) start)))
+        (eca-chat-test--type "```\nopen fence and **bold\n" t)
+        (expect (eca-chat-test--text-and-props (point-min) start)
+                :to-equal history))))
+
+  (it "bounds prompt fontification and Markdown regions to the prompt"
+    (eca-chat-test--with-fontified-chat
+      (insert "first line\nsecond line")
+      (let ((start (eca-chat--prompt-field-start-point))
+            (beg (1- (point-max)))
+            (end (point-max)))
+        (expect (eca-chat--fontify-region beg end)
+                :to-equal `(jit-lock-bounds ,beg . ,end))
+        (expect (car (markdown-syntax-propertize-extend-region beg end))
+                :to-be-less-than start)
+        (expect (car (eca-chat--syntax-propertize-extend-region-function beg end))
+                :to-be start)
+        (let ((font-lock-beg beg) (font-lock-end end))
+          (eca-chat--font-lock-extend-region)
+          (expect font-lock-beg :to-be start))
+        (expect (memq #'markdown-font-lock-extend-region
+                      font-lock-extend-region-functions)
+                :to-be nil)
+        (let ((jit-lock-context-unfontify-pos nil))
+          (expect (eca-chat--font-lock-extend-region-function beg end 0)
+                  :to-equal (markdown-font-lock-extend-region-function beg end 0))))))
+
+  (it "sets bidi-paragraph-direction from eca-chat-bidi-paragraph-direction"
+    (dolist (dir '(left-to-right nil))
+      (let ((eca-chat-bidi-paragraph-direction dir))
+        (eca-chat-test--with-fontified-chat
+          (expect bidi-paragraph-direction :to-be dir))))))
 
 (describe "eca-chat welcome logo"
   (it "draws the logo in braille as eca-cli, for displays without images"
