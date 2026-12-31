@@ -2664,12 +2664,15 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
        (setq-local eca-chat--message-output-tps nil)
        (let ((buf (current-buffer))
              (timer nil))
+         ;; Only this chat's mode line shows the turn time, and the
+         ;; tab lines don't change from one second to the next: leave
+         ;; the other windows alone.
          (setq timer
                (run-with-timer 1 1
                                (lambda ()
                                  (if (buffer-live-p buf)
                                      (with-current-buffer buf
-                                       (eca-chat--force-tab-line-update))
+                                       (force-mode-line-update))
                                    (cancel-timer timer)))))
          (setq-local eca-chat--modeline-timer timer))
        ;; Cancel any leftover stopping safety timer

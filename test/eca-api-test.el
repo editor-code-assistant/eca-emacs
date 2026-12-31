@@ -29,5 +29,11 @@
       (expect (eca-api--json-read-buffer)
               :to-equal '(:jsonrpc "2.0" :id 3 :result nil)))))
 
+(describe "eca-api--json-read-string"
+  (it "parses json from a string as a plist"
+    (expect (eca-api--json-read-string
+             "{\"id\":3,\"result\":null,\"ok\":false,\"items\":[1,\"é\"]}")
+            :to-equal '(:id 3 :result nil :ok nil :items [1 "é"]))))
+
 (provide 'eca-api-test)
 ;;; eca-api-test.el ends here
