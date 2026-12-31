@@ -1257,6 +1257,13 @@ Each is a (URL . TITLE) cons.  See `eca-chat--insert-turn-sources'.")
   "Cons of the key and value of the last `eca-chat--mode-line-layout'.")
 (defvar eca-chat--theme-generation 0
   "Count of theme switches, to invalidate caches of rendered widths.")
+(defvar-local eca-chat--line-cache nil
+  "Cached header and mode lines, see `eca-chat--cached-line'.
+Alist mapping live windows to alists of (BUILD . (SESSION KEY VALUE)).")
+(defvar-local eca-chat--has-timeline-entries 'dirty
+  "Cached result of `eca-chat--header-has-timeline-p'.
+Either a boolean or the symbol `dirty' when `eca-chat-expandable--id->ov'
+must be rescanned.")
 
 (defvar-local eca-chat--tool-call-elapsed-times (make-hash-table :test 'equal)
   "Mapping tool-call ID to `current-time' when toolCallRunning was received.")
@@ -2500,6 +2507,7 @@ Recovery path for a corrupted prompt block (see #305)."
   (eca-chat--invalidate-pending-approvals-cache)
   (eca-chat--invalidate-tab-line-cache)
   (eca-chat-expandable--reset-id-table)
+  (setq-local eca-chat--has-timeline-entries nil)
   (setq-local eca-chat--task-state nil)
   ;; Cancel loading-related timers and reset state
   (when eca-chat--stopping-safety-timer
@@ -2612,6 +2620,7 @@ after it move back with the text."
         (delete-overlay))
       (delete-overlay ov-label)
       (remhash content-id eca-chat-expandable--id->ov)
+      (setq-local eca-chat--has-timeline-entries 'dirty)
       ;; Its bar evaporates with its text.
       (delete-region start end)
       ;; The blocks around it may stack now.
@@ -3690,87 +3699,148 @@ the current line, making this predicate true at any end of line)."
     (and prompt-start
          (>= (point) prompt-start))))
 
+(defun eca-chat--header-click-map (command)
+  "Return a sparse keymap running COMMAND on a header-line click."
+  (let ((map (make-sparse-keymap)))
+    (define-key map [header-line mouse-1] command)
+    map))
+
+(defvar eca-chat--header-model-map
+  (eca-chat--header-click-map #'eca-chat-select-model)
+  "Keymap for clicking the model in the chat header line.")
+(defvar eca-chat--header-agent-map
+  (eca-chat--header-click-map #'eca-chat-select-agent)
+  "Keymap for clicking the agent in the chat header line.")
+(defvar eca-chat--header-variant-map
+  (eca-chat--header-click-map #'eca-chat-select-variant)
+  "Keymap for clicking the variant in the chat header line.")
+(defvar eca-chat--header-mcp-map
+  (eca-chat--header-click-map #'eca-mcp-details)
+  "Keymap for clicking the MCP summary in the chat header line.")
+(defvar eca-chat--header-timeline-map
+  (eca-chat--header-click-map #'eca-chat-timeline)
+  "Keymap for clicking the timeline search button in the chat header line.")
+(defvar eca-chat--header-gear-map
+  (eca-chat--header-click-map #'eca-settings-open-menu)
+  "Keymap for clicking the settings gear in the chat header line.")
+
 (defun eca-chat--header-line-options (session)
   "Return the model, agent, variant and MCP controls for SESSION."
   (when session
-    (let ((model-keymap (make-sparse-keymap))
-          (agent-keymap (make-sparse-keymap))
-          (variant-keymap (make-sparse-keymap))
-          (mcp-keymap (make-sparse-keymap)))
-      (define-key model-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-model)
-      (define-key agent-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-agent)
-      (define-key variant-keymap (kbd "<header-line> <mouse-1>") #'eca-chat-select-variant)
-      (define-key mcp-keymap (kbd "<header-line> <mouse-1>") #'eca-mcp-details)
-      (append
-       (list (propertize "model:"
-                         'font-lock-face 'eca-chat-option-key-face
+    (append
+     (list (propertize "model:"
+                       'font-lock-face 'eca-chat-option-key-face
+                       'pointer 'hand
+                       'keymap eca-chat--header-model-map)
+           (-some-> (eca-chat--model)
+             (propertize
+              'font-lock-face 'eca-chat-option-value-face
+              'pointer 'hand
+              'keymap eca-chat--header-model-map))
+           "  "
+           (propertize "agent:"
+                       'font-lock-face 'eca-chat-option-key-face
+                       'pointer 'hand
+                       'keymap eca-chat--header-agent-map)
+           (-some-> (eca-chat--agent)
+             (propertize 'font-lock-face 'eca-chat-option-value-face
                          'pointer 'hand
-                         'keymap model-keymap)
-             (-some-> (eca-chat--model)
-               (propertize
-                'font-lock-face 'eca-chat-option-value-face
-                'pointer 'hand
-                'keymap model-keymap))
-             "  "
-             (propertize "agent:"
-                         'font-lock-face 'eca-chat-option-key-face
+                         'keymap eca-chat--header-agent-map))
+           "  ")
+     (list (propertize "variant:"
+                       'font-lock-face 'eca-chat-option-key-face
+                       'pointer 'hand
+                       'keymap eca-chat--header-variant-map)
+           (propertize (or (eca-chat--variant) "-")
+                       'font-lock-face 'eca-chat-option-value-face
+                       'pointer 'hand
+                       'keymap eca-chat--header-variant-map)
+           "  ")
+     (list (propertize "mcps:"
+                       'font-lock-face 'eca-chat-option-key-face
+                       'pointer 'hand
+                       'keymap eca-chat--header-mcp-map)
+           (let ((summary (copy-sequence (eca-chat--mcps-summary session))))
+             ;; Append with lower priority so status faces keep their colors.
+             (font-lock-append-text-property 0 (length summary)
+                                             'font-lock-face 'eca-chat-option-value-face
+                                             summary)
+             (propertize summary
                          'pointer 'hand
-                         'keymap agent-keymap)
-             (-some-> (eca-chat--agent)
-               (propertize 'font-lock-face 'eca-chat-option-value-face
-                           'pointer 'hand
-                           'keymap agent-keymap))
-             "  ")
-       (list (propertize "variant:"
-                         'font-lock-face 'eca-chat-option-key-face
-                         'pointer 'hand
-                         'keymap variant-keymap)
-             (propertize (or (eca-chat--variant) "-")
-                         'font-lock-face 'eca-chat-option-value-face
-                         'pointer 'hand
-                         'keymap variant-keymap)
-             "  ")
-       (list (propertize "mcps:"
-                         'font-lock-face 'eca-chat-option-key-face
-                         'pointer 'hand
-                         'keymap mcp-keymap)
-             (let ((summary (copy-sequence (eca-chat--mcps-summary session))))
-               ;; Append with lower priority so status faces keep their colors.
-               (font-lock-append-text-property 0 (length summary)
-                                               'font-lock-face 'eca-chat-option-value-face
-                                               summary)
-               (propertize summary
-                           'pointer 'hand
-                           'keymap mcp-keymap)))))))
+                         'keymap eca-chat--header-mcp-map))))))
 
 (defun eca-chat--header-timeline-button (options)
   "Return the timeline button if it fits between OPTIONS and the gear."
   ;; Don't collect or sort the timeline during redisplay.
-  (when (cl-loop for ov being the hash-values of eca-chat-expandable--id->ov
-                 thereis (and (eq (overlay-buffer ov) (current-buffer))
-                              (or (overlay-get ov 'eca-chat--user-message-id)
-                                  (overlay-get ov 'eca-chat--flag-text))))
+  (when (eca-chat--header-has-timeline-p)
     (let* ((icon (propertize "⌕" 'face '(eca-chat-option-key-face header-line)))
            (width (eca-chat--string-pixel-width icon))
            (left (propertize (apply #'concat options) 'face 'header-line)))
       ;; Two columns for the gear, plus two on each side of the button.
       (when (<= (+ (eca-chat--string-pixel-width left) width (* 6 (frame-char-width)))
                 (window-body-width nil t))
-        (let ((map (make-sparse-keymap)))
-          (define-key map (kbd "<header-line> <mouse-1>") #'eca-chat-timeline)
-          (list (propertize " " 'display `(space :align-to (- right 4 (,width))))
-                (propertize icon 'keymap map 'pointer 'hand
-                            'help-echo "Search your messages and flags (C-c C-S-h)")))))))
+        (list (propertize " " 'display `(space :align-to (- right 4 (,width))))
+              (propertize icon 'keymap eca-chat--header-timeline-map 'pointer 'hand
+                          'help-echo "Search your messages and flags (C-c C-S-h)"))))))
+
+(defun eca-chat--cached-line (build session key)
+  "Return the selected window's line, calling BUILD with SESSION on a miss.
+While SESSION (`eq') and KEY (`equal') match, redisplay gets the same
+object without rebuilding it.  KEY is copied on a miss so in-place
+mutations to lists or vectors invalidate the cache."
+  (let* ((window (selected-window))
+         (lines (alist-get window eca-chat--line-cache))
+         (entry (alist-get build lines)))
+    (if (and entry
+             (eq session (car entry))
+             (equal key (cadr entry)))
+        (nth 2 entry)
+      (let ((value (funcall build session)))
+        (unless lines
+          (setq eca-chat--line-cache
+                (cl-delete-if-not #'window-live-p eca-chat--line-cache :key #'car)))
+        (setf (alist-get build (alist-get window eca-chat--line-cache))
+              (list session (copy-tree key t) value))
+        value))))
+
+(defun eca-chat--line-display-key ()
+  "Return what pixel widths in chat lines depend on.
+Covers the selected frame's font, theme and buffer face remapping."
+  (vector (frame-char-width) eca-chat--theme-generation
+          custom-enabled-themes face-remapping-alist
+          (bound-and-true-p text-scale-mode-amount)))
+
+(defun eca-chat--header-has-timeline-p ()
+  "Return non-nil when the chat has user messages or flags to search."
+  (when (eq eca-chat--has-timeline-entries 'dirty)
+    (setq-local eca-chat--has-timeline-entries
+                (cl-loop for ov being the hash-values of eca-chat-expandable--id->ov
+                         thereis (and (eq (overlay-buffer ov) (current-buffer))
+                                      (or (overlay-get ov 'eca-chat--user-message-id)
+                                          (overlay-get ov 'eca-chat--flag-text))
+                                      t))))
+  eca-chat--has-timeline-entries)
 
 (defun eca-chat--header-line-string (session)
-  "Return the chat header line for SESSION."
+  "Return the chat header line for SESSION.
+Rebuilt only when its inputs change, see `eca-chat--cached-line'."
+  (eca-chat--cached-line
+   #'eca-chat--header-line-build session
+   (vector (eca-chat--model)
+           (eca-chat--agent)
+           (eca-chat--variant)
+           (and (eca--session-p session) (eca--session-tool-servers session))
+           (eca-chat--header-has-timeline-p)
+           (window-body-width nil t)
+           (eca-chat--line-display-key))))
+
+(defun eca-chat--header-line-build (session)
+  "Build the chat header line for SESSION."
   (when-let* ((options (eca-chat--header-line-options session)))
-    (let ((gear-keymap (make-sparse-keymap)))
-      (define-key gear-keymap (kbd "<header-line> <mouse-1>") #'eca-settings-open-menu)
-      (append options (eca-chat--header-timeline-button options)
-              (list (propertize " " 'display '(space :align-to (- right 2)))
-                    (propertize "⚙" 'font-lock-face 'eca-chat-option-key-face
-                                'pointer 'hand 'keymap gear-keymap))))))
+    (append options (eca-chat--header-timeline-button options)
+            (list (propertize " " 'display '(space :align-to (- right 2)))
+                  (propertize "⚙" 'font-lock-face 'eca-chat-option-key-face
+                              'pointer 'hand 'keymap eca-chat--header-gear-map)))))
 
 (defun eca-chat--number->friendly-number (n)
   "Format N as `x.yM` for |N| >= 1M, `x.yK` for |N| >= 1K.
@@ -4645,6 +4715,54 @@ cached while the texts, window width, font and theme are the same."
         layout))))
 
 (defun eca-chat--mode-line-string (session)
+  "Return the mode-line string for SESSION.
+Rebuilt only when its inputs change, see `eca-chat--cached-line'.
+A running turn's elapsed time and quota ages tick at most once a second."
+  (eca-chat--cached-line
+   #'eca-chat--mode-line-build session
+   (let ((session-p (eca--session-p session)))
+     (vector eca-chat--closed
+             eca-chat-mode-line-format
+             (and session-p (eca--session-workspace-folders session))
+             (and session-p (eca--session-jobs session))
+             (and session-p (eca--session-init-tasks session))
+             eca-chat--custom-title
+             eca-chat--title
+             eca-chat--turn-usage-told
+             (not (null eca-chat--prompt-start-time))
+             ;; Seconds of the running turn, else clock seconds for quota ages.
+             (cond
+              (eca-chat--prompt-start-time
+               (floor (- (float-time) (float-time eca-chat--prompt-start-time))))
+              (eca-chat--quota (floor (float-time))))
+             eca-chat--turn-duration-secs
+             (eca-chat--has-pending-approvals-p)
+             eca-chat--message-output-tps
+             eca-chat-tps-format
+             eca-chat--context-breakdown
+             eca-chat--session-auto-compact-percentage
+             eca-chat-context-bar-width
+             eca-chat-context-bar-show-compaction-marker
+             eca-chat--message-input-tokens
+             eca-chat--message-output-tokens
+             eca-chat--session-tokens
+             eca-chat--message-cost
+             eca-chat--session-cost
+             eca-chat--quota
+             eca-chat--session-limit-context
+             eca-chat--session-limit-output
+             eca-chat-usage-string-format
+             eca-chat--server-version
+             (eca-chat--trust)
+             (display-graphic-p)
+             eca-chat-trust-on-symbol
+             eca-chat-trust-off-symbol
+             eca-chat-trust-on-symbol-tty
+             eca-chat-trust-off-symbol-tty
+             (eca-chat--mode-line-available-width)
+             (eca-chat--line-display-key)))))
+
+(defun eca-chat--mode-line-build (session)
   "Build mode-line string for SESSION from `eca-chat-mode-line-format'.
 When the window is too narrow for both sides, the start of the left
 side is elided, or of the right side when it does not fit alone, so
@@ -6743,6 +6861,8 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                  "" nil nil t)
                 (when-let* ((ov (eca-chat--get-expandable-content block-id)))
                   (overlay-put ov 'eca-chat--user-message-id content-id)
+                  (when content-id
+                    (setq-local eca-chat--has-timeline-entries t))
                   (overlay-put ov 'eca-chat--timestamp time)
                   (eca-chat--insert-user-message-header session ov content-id msg-text time)
                   (eca-chat--paint-user-message ov)
@@ -6827,6 +6947,8 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                                                 (- (buffer-size) size))))
            (when-let* ((ov (eca-chat--get-expandable-content flag-content-id)))
              (overlay-put ov 'eca-chat--flag-text flag-text)
+             (when flag-text
+               (setq-local eca-chat--has-timeline-entries t))
              (overlay-put ov 'eca-chat--flag-after-id after-id)
              ;; Replaying history tells us no creation time.
              (when (and after-id (not eca-chat--insertion-point-override)
@@ -7450,7 +7572,8 @@ Needed after inserting text above them, as they are plain numbers."
           (when-let* ((id (overlay-get o 'eca-chat--expandable-content-id)))
             (remhash id eca-chat-expandable--id->ov))
           (delete-overlay o)))
-      (delete-region start end))
+      (delete-region start end)
+      (setq-local eca-chat--has-timeline-entries 'dirty))
     ;; Like `eca-chat--mark-header', point at the end of the last
     ;; user message, where its response starts.
     (setq-local eca-chat--last-user-message-pos
