@@ -352,6 +352,7 @@ transcribes the recording, \\[eca-chat-dictation-cancel] cancels it."
                            (user-error "%s" (eca-error "Could not start the recorder %s: %s"
                                                        (car command) (error-message-string err)))))))
     (process-put process 'eca-chat-buffer buffer)
+    (process-put process 'eca-file file)
     (process-put process 'eca-stop (if (string= "ffmpeg" (file-name-base (car command))) 'quit 'interrupt))
     (setq-local eca-chat--dictation-state 'recording)
     (setq-local eca-chat--dictation-process process)
@@ -387,24 +388,26 @@ transcribes the recording, \\[eca-chat-dictation-cancel] cancels it."
   "Transcribe or drop the recording once its recorder PROCESS exits."
   (unless (process-live-p process)
     (let ((buffer (process-get process 'eca-chat-buffer))
-          (intent (process-get process 'eca-intent))
+          (file (process-get process 'eca-file))
           (output (eca-chat--dictation-process-output process)))
-      (when (buffer-live-p (process-buffer process))
-        (kill-buffer (process-buffer process)))
-      (when (buffer-live-p buffer)
-        (with-current-buffer buffer
-          (when (eq process eca-chat--dictation-process)
-            (setq-local eca-chat--dictation-process nil)
-            (cond
-             ((eq intent 'cancel)
-              (eca-chat--dictation-reset))
-             ((eca-chat--dictation-has-audio-p eca-chat--dictation-file)
-              (unless intent
-                (eca-info "Reached the %s seconds dictation limit: transcribing" eca-chat-dictation-max-seconds))
-              (eca-chat--dictation-transcribe))
-             (t
-              (eca-chat--dictation-reset)
-              (eca-error "Nothing was recorded%s" (if output (concat ": " output) ""))))))))))
+      ;; Cancellation detaches the recorder.  Its sentinel still owns the WAV.
+      (unwind-protect
+          (progn
+            (when (buffer-live-p (process-buffer process))
+              (kill-buffer (process-buffer process)))
+            (when (and (buffer-live-p buffer)
+                       (eq process (buffer-local-value 'eca-chat--dictation-process buffer)))
+              (with-current-buffer buffer
+                (setq-local eca-chat--dictation-process nil)
+                (if (eca-chat--dictation-has-audio-p file)
+                    (progn
+                      (when (eq eca-chat--dictation-state 'recording)
+                        (eca-info "Reached the %s seconds dictation limit: transcribing" eca-chat-dictation-max-seconds))
+                      (eca-chat--dictation-transcribe))
+                  (eca-chat--dictation-reset)
+                  (eca-error "Nothing was recorded%s" (if output (concat ": " output) ""))))))
+        (when (and file (file-exists-p file))
+          (delete-file file))))))
 
 ;;;; Transcribing
 
@@ -445,9 +448,6 @@ transcribes the recording, \\[eca-chat-dictation-cancel] cancels it."
       (error
        (eca-chat--dictation-reset)
        (eca-error "Could not transcribe: %s" (error-message-string err))))
-    ;; Sent: the recording isn't needed anymore.
-    (when (and file (file-exists-p file))
-      (delete-file file))
     (setq-local eca-chat--dictation-file nil)))
 
 (defun eca-chat--dictation-error-message (error)
@@ -491,11 +491,9 @@ A space separates it from a word before it.  It isn't sent."
   (setq-local eca-chat--dictation-timer nil))
 
 (defun eca-chat--dictation-reset ()
-  "Back to no dictation in the current chat, dropping its recording."
+  "Clear the current chat's dictation state without deleting the WAV."
   (eca-chat--dictation-end-hold)
   (eca-chat--dictation-cancel-timer)
-  (when (and eca-chat--dictation-file (file-exists-p eca-chat--dictation-file))
-    (delete-file eca-chat--dictation-file))
   (setq-local eca-chat--dictation-state nil)
   (setq-local eca-chat--dictation-process nil)
   (setq-local eca-chat--dictation-file nil)
@@ -512,9 +510,10 @@ A space separates it from a word before it.  It isn't sent."
     (let ((process eca-chat--dictation-process))
       (setq-local eca-chat--dictation-request (1+ eca-chat--dictation-request))
       (eca-chat--dictation-reset)
-      (when (process-live-p process)
-        (process-put process 'eca-intent 'cancel)
-        (delete-process process)))))
+      (when (and process (process-live-p process))
+        ;; `kill-process', not `delete-process', which forgets it at
+        ;; once: its sentinel runs once it exited, to drop the file.
+        (kill-process process)))))
 
 (defun eca-chat--dictation-finish ()
   "Stop the current chat's recording and transcribe it."
@@ -526,11 +525,7 @@ A space separates it from a word before it.  It isn't sent."
         (eca-chat-dictation-recording-mode -1))
       (setq-local eca-chat--dictation-state 'transcribing)
       (eca-chat--refresh-prompt-prefix)
-      (if (process-live-p process)
-          (progn
-            (process-put process 'eca-intent 'transcribe)
-            (eca-chat--dictation-stop-recorder process))
-        (eca-chat--dictation-transcribe)))))
+      (eca-chat--dictation-stop-recorder process))))
 
 ;;;; Holding a key
 
