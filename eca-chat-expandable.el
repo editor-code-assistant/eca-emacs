@@ -35,6 +35,18 @@
   `(let ((inhibit-read-only t))
      ,@body))
 
+(defmacro eca-chat--without-undo (&rest body)
+  "Execute BODY without recording undo, clearing prior undo history.
+Prevents Emacs from allocating undo entries for programmatic buffer
+edits, and drops any stale prompt undo entries whose positions
+could be shifted by edits before the prompt."
+  (declare (indent 0) (debug t))
+  `(prog1
+       (let ((buffer-undo-list t))
+         ,@body)
+     (when (consp buffer-undo-list)
+       (setq-local buffer-undo-list nil))))
+
 (defmacro eca-chat--with-current-buffer (buffer &rest body)
   "Eval BODY inside chat BUFFER."
   (declare (indent 1) (debug t))
@@ -185,10 +197,7 @@ Should be called whenever overlays are wholesale removed (e.g.
 ;;;; Content text
 
 (cl-defstruct (eca-chat--expandable-text
-               (:constructor eca-chat--expandable-text-create
-                             (&optional string
-                                        &aux (joined (or string ""))
-                                        (length (length joined))))
+               (:constructor eca-chat--expandable-text--make)
                (:copier nil))
   "Content text of an expandable block, cheap to grow chunk by chunk.
 JOINED is a string and PENDING the chunks appended after it, newest
@@ -196,30 +205,64 @@ first.  Streaming events like `reasonText' append a small chunk at a
 time: concatenating on each append copied the whole content every
 time, making long thinking blocks quadratic (#337).  Appending only
 conses the chunk now, and the chunks are joined once, when the full
-string is needed by `eca-chat--expandable-text-string'.  LENGTH is
-the length of the whole text, kept up to date without joining.
+string is needed by `eca-chat--expandable-text-string'.  LEN is the
+length of the joined and pending text, kept up to date without
+joining.  BUILDER, when non-nil, is a zero-arg function that builds
+the initial string lazily on first read.
 
 The text is kept raw: the block indent is only added as `line-prefix'
 when inserting it in the buffer, so plain chunks join into a string
 without text property intervals, which are costly to copy."
   (joined "")
   (pending nil)
-  (length 0))
+  (len 0)
+  (builder nil))
+
+(defun eca-chat--expandable-text-create (&optional content)
+  "Create an `eca-chat--expandable-text' from CONTENT.
+CONTENT may be nil, a string, or a zero-arg function building the
+string lazily on first read."
+  (if (functionp content)
+      (eca-chat--expandable-text--make :builder content)
+    (let ((str (or content "")))
+      (eca-chat--expandable-text--make :joined str :len (length str)))))
+
+(defun eca-chat--expandable-text--materialize (text)
+  "Run TEXT's lazy builder once, if any, caching the built string."
+  (when-let* ((builder (eca-chat--expandable-text-builder text)))
+    (let ((built (or (funcall builder) "")))
+      (setf (eca-chat--expandable-text-builder text) nil
+            (eca-chat--expandable-text-joined text) built)
+      (cl-incf (eca-chat--expandable-text-len text) (length built)))))
+
+(defun eca-chat--expandable-text-length (text)
+  "Return the character length of TEXT, materializing it if lazy."
+  (eca-chat--expandable-text--materialize text)
+  (eca-chat--expandable-text-len text))
 
 (defun eca-chat--expandable-text-append (text chunk)
   "Append the string CHUNK to TEXT."
   (when (and chunk (not (string-empty-p chunk)))
     (push chunk (eca-chat--expandable-text-pending text))
-    (cl-incf (eca-chat--expandable-text-length text) (length chunk))))
+    (cl-incf (eca-chat--expandable-text-len text) (length chunk))))
 
-(defun eca-chat--expandable-text-replace (text string)
-  "Replace all of TEXT with STRING."
-  (setf (eca-chat--expandable-text-joined text) (or string "")
-        (eca-chat--expandable-text-pending text) nil
-        (eca-chat--expandable-text-length text) (length string)))
+(defun eca-chat--expandable-text-replace (text content)
+  "Replace all of TEXT with CONTENT.
+CONTENT may be nil, a string, or a zero-arg lazy builder function."
+  (if (functionp content)
+      (setf (eca-chat--expandable-text-joined text) ""
+            (eca-chat--expandable-text-pending text) nil
+            (eca-chat--expandable-text-len text) 0
+            (eca-chat--expandable-text-builder text) content)
+    (let ((str (or content "")))
+      (setf (eca-chat--expandable-text-joined text) str
+            (eca-chat--expandable-text-pending text) nil
+            (eca-chat--expandable-text-len text) (length str)
+            (eca-chat--expandable-text-builder text) nil))))
 
 (defun eca-chat--expandable-text-string (text)
-  "Return the full string of TEXT, joining its pending chunks once."
+  "Return the full string of TEXT, running any builder and joining once."
+  (eca-chat--expandable-text--materialize text)
   (when-let* ((pending (eca-chat--expandable-text-pending text)))
     (setf (eca-chat--expandable-text-joined text)
           (apply #'concat (eca-chat--expandable-text-joined text)
@@ -229,7 +272,8 @@ without text property intervals, which are costly to copy."
 
 (defun eca-chat--expandable-text-empty-p (text)
   "Return non-nil when TEXT is empty."
-  (and (null (eca-chat--expandable-text-pending text))
+  (and (null (eca-chat--expandable-text-builder text))
+       (null (eca-chat--expandable-text-pending text))
        (string-empty-p (eca-chat--expandable-text-joined text))))
 
 (defun eca-chat--expandable-content-empty-p (ov-content)
@@ -1107,9 +1151,10 @@ NESTED-PROPS is a plist with :parent-id and :label-indent for nested blocks."
         (let ((start (point))
               (indent (overlay-get parent-content-ov
                                    'eca-chat--expandable-content-indent)))
-          (goto-char (eca-chat--ensure-empty-line-before start))
-          (add-text-properties start (point)
-                               (list 'line-prefix indent 'wrap-prefix indent))
+          (eca-chat--without-undo
+            (goto-char (eca-chat--ensure-empty-line-before start))
+            (add-text-properties start (point)
+                                 (list 'line-prefix indent 'wrap-prefix indent)))
           (eca-chat--expandable-paint-content parent-ov start (point))))
       (eca-chat--insert-expandable-block id label content
                                          (car icons) (cdr icons)
@@ -1252,7 +1297,8 @@ any text they covered, including surrounding newlines added during insertion."
       (remhash id eca-chat-expandable--id->ov)
       ;; Remove the text region
       (let ((inhibit-read-only t))
-        (delete-region start end)))))
+        (eca-chat--without-undo
+          (delete-region start end))))))
 
 (defun eca-chat--update-expandable-content (id label content &optional append-content? parent-id)
   "Update to LABEL and CONTENT the expandable content of id ID.
@@ -1295,40 +1341,46 @@ in parent."
                                   (get-text-property label-start 'font-lock-face))
                            (equal (and (stringp label-prefix) (substring-no-properties label-prefix))
                                   (and (stringp cur-prefix) (substring-no-properties cur-prefix))))
-                (goto-char label-start)
-                (delete-region (point) label-end)
-                (eca-chat--insert (eca-chat--propertize-unset
-                                   (eca-chat--propertize-only-first-word label
-                                                                         'line-prefix label-prefix)
-                                   'help-echo "mouse-1 / RET / tab: expand/collapse"))
+                (eca-chat--without-undo
+                  (goto-char label-start)
+                  (delete-region (point) label-end)
+                  (eca-chat--insert (eca-chat--propertize-unset
+                                     (eca-chat--propertize-only-first-word label
+                                                                           'line-prefix label-prefix)
+                                     'help-echo "mouse-1 / RET / tab: expand/collapse")))
                 ;; Repaint the backgrounds of the label after replacing it
                 (eca-chat--expandable-paint-label ov-label)
                 ;; Approval buttons come and go with the label.
                 (eca-chat--expandable-restack ov-label))))
           (when open?
-            (let ((delta (eca-chat--expandable-content-indented
-                          ov-content content
-                          (eca-chat--expandable-text-length text))))
+            (let* ((chunk (if append-content?
+                              content
+                            (eca-chat--expandable-text-string text)))
+                   (delta (eca-chat--expandable-content-indented
+                           ov-content chunk
+                           (eca-chat--expandable-text-length text))))
               (if append-content?
                   ;; Before the closing line: one insertion per chunk.
                   (let* ((end (overlay-end ov-content))
                          (closing? (and (> end (overlay-start ov-content))
                                         (get-text-property (1- end) 'eca-chat--expandable-closing)))
                          (insert-start (if closing? (1- end) end)))
-                    (goto-char insert-start)
-                    (eca-chat--insert delta)
-                    (cond
-                     ((and closing? (bolp)) (delete-region (point) (1+ (point))))
-                     ((not (or closing? (bolp)))
-                      (eca-chat--insert (eca-chat--expandable-closing-line ov-content))))
+                    (eca-chat--without-undo
+                      (goto-char insert-start)
+                      (eca-chat--insert delta)
+                      (cond
+                       ((and closing? (bolp)) (delete-region (point) (1+ (point))))
+                       ((not (or closing? (bolp)))
+                        (eca-chat--insert (eca-chat--expandable-closing-line ov-content)))))
                     (eca-chat--expandable-paint-content
                      ov-label insert-start (overlay-end ov-content)))
                 (progn
-                  (delete-region (overlay-start ov-content) (overlay-end ov-content))
-                  (goto-char (overlay-start ov-content))
-                  (eca-chat--insert delta)
-                  (unless (bolp)
-                    (eca-chat--insert (eca-chat--expandable-closing-line ov-content)))
+                  (eca-chat--without-undo
+                    (delete-region (overlay-start ov-content) (overlay-end ov-content))
+                    (goto-char (overlay-start ov-content))
+                    (eca-chat--insert delta)
+                    (unless (bolp)
+                      (eca-chat--insert (eca-chat--expandable-closing-line ov-content))))
                   (eca-chat--expandable-paint-content
                    ov-label (overlay-start ov-content) (overlay-end ov-content)))))))
         ;; When nested, sync the updated label back to parent's child spec
@@ -1384,57 +1436,58 @@ If FORCE? decide to CLOSE? or not."
       (unless already-in-state?
         (eca-chat--with-preserved-scroll
           (save-excursion
-            (goto-char (overlay-start ov-label))
-            (if (or close? (not has-content?))
+            (eca-chat--without-undo
+              (goto-char (overlay-start ov-label))
+              (if (or close? (not has-content?))
+                  (progn
+                    (put-text-property (point) (line-end-position)
+                                       'line-prefix (eca-chat--expandable-label-prefix
+                                                     ov-label has-content? nil))
+                    (goto-char (1+ (line-end-position)))
+                    ;; Destroy nested blocks first (they are within content region)
+                    (eca-chat--destroy-nested-blocks id)
+                    (delete-region (overlay-start ov-content) (overlay-end ov-content))
+                    (overlay-put ov-content 'face nil)
+                    (overlay-put ov-label 'eca-chat--expandable-content-toggle nil))
                 (progn
                   (put-text-property (point) (line-end-position)
-                                     'line-prefix (eca-chat--expandable-label-prefix
-                                                   ov-label has-content? nil))
-                  (goto-char (1+ (line-end-position)))
-                  ;; Destroy nested blocks first (they are within content region)
-                  (eca-chat--destroy-nested-blocks id)
-                  (delete-region (overlay-start ov-content) (overlay-end ov-content))
-                  (overlay-put ov-content 'face nil)
-                  (overlay-put ov-label 'eca-chat--expandable-content-toggle nil))
-              (progn
-                (put-text-property (point) (line-end-position)
-                                   'line-prefix (overlay-get ov-label 'eca-chat--expandable-content-close-icon))
-                (goto-char (overlay-start ov-content))
-                (let ((content (eca-chat--expandable-text-string
-                                (overlay-get ov-content 'eca-chat--expandable-content-content))))
-                  (if segments
-                      ;; Segments-aware rendering: interleave text and children in order
-                      (let* ((segmented-text (eca-chat--segments-total-text segments))
-                             (trailing-text (when (> (length content) (length segmented-text))
-                                              (substring content (length segmented-text)))))
-                        (dolist (seg segments)
-                          (pcase (plist-get seg :type)
-                            ('text (eca-chat--insert (eca-chat--expandable-content-indented
-                                                      ov-content (plist-get seg :content)
-                                                      (length content))))
-                            ('child
-                             (eca-chat--render-nested-block ov-label seg)
-                             ;; render-nested-block uses save-excursion so point stays
-                             ;; before the child; advance past it to maintain order
-                             (goto-char (overlay-end ov-content)))))
-                        ;; Insert any trailing text not yet captured in segments
-                        (when (and trailing-text (not (string-empty-p trailing-text)))
-                          (eca-chat--insert (eca-chat--expandable-content-indented
-                                             ov-content trailing-text (length content)))))
-                    (eca-chat--insert (eca-chat--expandable-content-indented ov-content content)))
-                  (goto-char (overlay-end ov-content))
-                  (unless (bolp)
-                    (eca-chat--insert (eca-chat--expandable-closing-line ov-content))))
-                (overlay-put ov-content 'face
-                             (eca-chat--expandable-block-face
-                              (overlay-get ov-content 'eca-chat--expandable-block-nested)
-                              (overlay-get ov-label 'eca-chat--expandable-content-bar-face)))
-                (eca-chat--expandable-paint-content
-                 ov-label (overlay-start ov-content) (overlay-end ov-content))
-                (overlay-put ov-label 'eca-chat--expandable-content-toggle t)))
-            ;; Repaint the backgrounds of the label after the icon swap
-            (eca-chat--expandable-paint-label ov-label)
-            (eca-chat--expandable-restack ov-label)))
+                                     'line-prefix (overlay-get ov-label 'eca-chat--expandable-content-close-icon))
+                  (goto-char (overlay-start ov-content))
+                  (let ((content (eca-chat--expandable-text-string
+                                  (overlay-get ov-content 'eca-chat--expandable-content-content))))
+                    (if segments
+                        ;; Segments-aware rendering: interleave text and children in order
+                        (let* ((segmented-text (eca-chat--segments-total-text segments))
+                               (trailing-text (when (> (length content) (length segmented-text))
+                                                (substring content (length segmented-text)))))
+                          (dolist (seg segments)
+                            (pcase (plist-get seg :type)
+                              ('text (eca-chat--insert (eca-chat--expandable-content-indented
+                                                        ov-content (plist-get seg :content)
+                                                        (length content))))
+                              ('child
+                               (eca-chat--render-nested-block ov-label seg)
+                               ;; render-nested-block uses save-excursion so point stays
+                               ;; before the child; advance past it to maintain order
+                               (goto-char (overlay-end ov-content)))))
+                          ;; Insert any trailing text not yet captured in segments
+                          (when (and trailing-text (not (string-empty-p trailing-text)))
+                            (eca-chat--insert (eca-chat--expandable-content-indented
+                                               ov-content trailing-text (length content)))))
+                      (eca-chat--insert (eca-chat--expandable-content-indented ov-content content)))
+                    (goto-char (overlay-end ov-content))
+                    (unless (bolp)
+                      (eca-chat--insert (eca-chat--expandable-closing-line ov-content))))
+                  (overlay-put ov-content 'face
+                               (eca-chat--expandable-block-face
+                                (overlay-get ov-content 'eca-chat--expandable-block-nested)
+                                (overlay-get ov-label 'eca-chat--expandable-content-bar-face)))
+                  (eca-chat--expandable-paint-content
+                   ov-label (overlay-start ov-content) (overlay-end ov-content))
+                  (overlay-put ov-label 'eca-chat--expandable-content-toggle t)))
+              ;; Repaint the backgrounds of the label after the icon swap
+              (eca-chat--expandable-paint-label ov-label)
+              (eca-chat--expandable-restack ov-label))))
         ;; Toggling open inserts block content into the read-only history
         ;; region, so re-protect the block, which may belong to an
         ;; earlier turn outside the streamed scope.  Only the block

@@ -1582,10 +1582,10 @@ explicitly with `eca-chat-delete' or the /delete-chat command."
         (eca-chat--notify-status-changed session)))))
 
 (defun eca-chat--insert (&rest contents)
-  "Insert CONTENTS reseting undo-list to avoid buffer inconsistencies."
+  "Insert CONTENTS without recording undo and reset undo history."
   (let ((inhibit-read-only t))
-    (apply #'insert contents))
-  (setq-local buffer-undo-list nil))
+    (eca-chat--without-undo
+      (apply #'insert contents))))
 
 (defmacro eca-chat--with-overlays-pushed-past (pos &rest body)
   "Run BODY, which inserts text at POS, keeping overlays after it.
@@ -1705,11 +1705,16 @@ Cancels the shared timer when no more tool calls are being tracked."
                 (let ((prop-start (text-property-any label-start label-end
                                                      'eca-chat--elapsed-time t)))
                   (when prop-start
-                    (let ((prop-end (next-single-property-change
-                                     prop-start 'eca-chat--elapsed-time nil label-end)))
-                      (goto-char prop-start)
-                      (delete-region prop-start prop-end)
-                      (insert new-time)))))))
+                    (let* ((prop-end (next-single-property-change
+                                      prop-start 'eca-chat--elapsed-time nil label-end))
+                           (old-len (- prop-end prop-start)))
+                      (let ((buffer-undo-list t))
+                        (goto-char prop-start)
+                        (delete-region prop-start prop-end)
+                        (insert new-time))
+                      (when (and (/= old-len (length new-time))
+                                 (consp buffer-undo-list))
+                        (setq-local buffer-undo-list nil))))))))
           ;; Keep the overlay property in sync so that functions which
           ;; rebuild the label from stored properties (e.g.
           ;; eca-chat--update-parent-subagent-status) use the latest value.
@@ -2480,7 +2485,8 @@ Recovery path for a corrupted prompt block (see #305)."
          (start (when ovs (apply #'min (mapcar #'overlay-start ovs)))))
     (mapc #'delete-overlay ovs)
     (eca-chat--invalidate-overlay-caches)
-    (delete-region (or start (point-max)) (point-max))
+    (eca-chat--without-undo
+      (delete-region (or start (point-max)) (point-max)))
     (goto-char (point-max))
     (unless (bolp) (eca-chat--insert "\n"))
     (eca-chat--insert-prompt-string)
@@ -2494,7 +2500,8 @@ Recovery path for a corrupted prompt block (see #305)."
     (eca-chat--spinner-stop))
   (eca-chat--stream-flush)
   (let ((inhibit-read-only t))
-    (erase-buffer)
+    (eca-chat--without-undo
+      (erase-buffer))
     (remove-overlays (point-min) (point-max)))
   (eca-chat--invalidate-overlay-caches)
   (eca-chat--invalidate-pending-approvals-cache)
@@ -2613,7 +2620,8 @@ after it move back with the text."
       (delete-overlay ov-label)
       (remhash content-id eca-chat-expandable--id->ov)
       ;; Its bar evaporates with its text.
-      (delete-region start end)
+      (eca-chat--without-undo
+        (delete-region start end))
       ;; The blocks around it may stack now.
       (eca-chat--expandable-restack-before start)
       (eca-chat--shift-saved-positions end (- start end)))))
@@ -2718,8 +2726,9 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
 (defun eca-chat--set-prompt (text)
   "Set the chat prompt to be TEXT."
   (-some-> (eca-chat--prompt-field-start-point) (goto-char))
-  (delete-region (point) (point-max))
-  (eca-chat--insert text))
+  (eca-chat--without-undo
+    (delete-region (point) (point-max))
+    (eca-chat--insert text)))
 
 (defun eca-chat--cycle-history (n)
   "Cycle history by N."
@@ -3502,12 +3511,12 @@ the context-area overlay's start advances past inserted content."
         ;; An edit that crossed the prompt block markup can invert
         ;; these bounds; skip instead of signaling (see #305).
         (when (<= start end)
-          (delete-region start end)
-          (goto-char start)
-          (dolist (seg eca-chat-transient-area-segments)
-            (when-let* ((str (funcall seg)))
-              (insert-before-markers str)))
-          (setq-local buffer-undo-list nil))))))
+          (eca-chat--without-undo
+            (delete-region start end)
+            (goto-char start)
+            (dolist (seg eca-chat-transient-area-segments)
+              (when-let* ((str (funcall seg)))
+                (insert-before-markers str)))))))))
 
 (defun eca-chat--steer-prompt (session prompt)
   "Steer the running prompt for SESSION by injecting PROMPT at the next LLM turn."
@@ -5304,6 +5313,17 @@ non-nil."
       body
     (propertize body 'eca-no-fontify t)))
 
+(defmacro eca-chat--lazy-tool-call-body (&rest body)
+  "Return a zero-arg builder evaluating BODY as a tool call body on demand.
+Captures `eca-chat-tool-call-fontify-markdown' at render time so
+deferred expansion matches the setting active when the event arrived."
+  (declare (indent 0) (debug t))
+  (let ((fontify (gensym "fontify-")))
+    `(let ((,fontify eca-chat-tool-call-fontify-markdown))
+       (lambda ()
+         (let ((eca-chat-tool-call-fontify-markdown ,fontify))
+           (eca-chat--tool-call-body (progn ,@body)))))))
+
 (defun eca-chat--fontify-code (code mode)
   "Return CODE colored by major MODE with `font-lock-face' properties.
 Return CODE as is when MODE is unavailable or fails."
@@ -5984,13 +6004,13 @@ Append STATUS, ROOTS and optional PARENT-ID."
       (when view-diff-btn
         (concat " " view-diff-btn))
       approval-text)
-     (eca-chat--tool-call-body
-      (concat "Tool: " (eca-chat--tool-call-inline-code name)
-              (eca-chat--content-table
-               `(,@(when (plist-get args :all_occurrences)
-                     '(("All occurrences" . "yes")))
-                 ,@(eca-chat--extra-argument-rows args handled)))
-              "\n" (eca-chat--file-change-diff path diff roots)))
+     (eca-chat--lazy-tool-call-body
+       (concat "Tool: " (eca-chat--tool-call-inline-code name)
+               (eca-chat--content-table
+                `(,@(when (plist-get args :all_occurrences)
+                      '(("All occurrences" . "yes")))
+                  ,@(eca-chat--extra-argument-rows args handled)))
+               "\n" (eca-chat--file-change-diff path diff roots)))
      nil
      parent-id)))
 
@@ -6030,53 +6050,53 @@ Can include optional APPROVAL-TEXT and TIME.
 Append STATUS and optional PARENT-ID and OUTPUT-TEXT.
 APPROVED? is non-nil when the tool call is already approved (trusted,
 auto-allowed or manually approved), coloring commands accordingly."
-  (-let* (((&plist :arguments args :details details :id id) content)
-          (commands (plist-get details :commands))
-          (raw-command (or (plist-get args :command) ""))
-          (work-dir (plist-get args :working_directory))
-          (background (plist-get args :background))
-          (handled (append '(:command :working_directory :background)
-                           (when (and (equal (plist-get content :name) "git")
-                                      (plist-get content :summary))
-                             '(:operation :summary))))
-          (annotate? (and approval-text t))
-          (show-breakdown? (or (> (length commands) 1)
-                               (and annotate?
-                                    (seq-some (lambda (cmd) (not (plist-get cmd :approvalKey)))
-                                              commands))))
-          (raw-face (if (= 1 (length commands))
-                        ;; Single command: the raw line is the command itself,
-                        ;; so it carries the approval-state color directly.
-                        (eca-chat--shell-command-state-face (elt commands 0) approved?)
-                      'eca-chat--tool-call-argument-value-face))
-          (body (concat (propertize "$ " 'font-lock-face 'eca-chat-shell-command-breakdown-prefix-face)
-                        (propertize raw-command
-                                    'font-lock-face raw-face
-                                    'eca-no-fontify t)
-                        (when show-breakdown?
-                          (concat "\n\n"
-                                  (mapconcat #'identity
-                                             (seq-map-indexed
-                                              (lambda (cmd idx)
-                                                (eca-chat--shell-command-breakdown-line
-                                                 cmd (if (zerop idx) "$ " "↳ ") annotate? approved?))
-                                              commands)
-                                             "\n")))
-                        (when (and work-dir (not (string-empty-p work-dir)))
-                          (concat "\n" (propertize (concat "in " work-dir)
-                                                   'font-lock-face 'eca-chat--tool-call-table-key-face)))
-                        (when background
-                          (concat "\n" (propertize (format "background: %s" background)
-                                                   'font-lock-face 'eca-chat--tool-call-table-key-face)))
-                        (eca-chat--content-table (eca-chat--extra-argument-rows args handled))
-                        (when (and output-text (not (string-empty-p output-text)))
-                          (concat "\n" (eca-chat--content-table `(("Output" . ,output-text))))))))
+  (-let* (((&plist :arguments args :details details :id id) content))
     (eca-chat--update-expandable-content
      id
      (eca-chat--tool-call-label-with-status
       (propertize label 'font-lock-face 'eca-chat-mcp-tool-call-label-face)
       status time approval-text)
-     (eca-chat--tool-call-body body)
+     (eca-chat--lazy-tool-call-body
+       (let* ((commands (plist-get details :commands))
+              (raw-command (or (plist-get args :command) ""))
+              (work-dir (plist-get args :working_directory))
+              (background (plist-get args :background))
+              (handled (append '(:command :working_directory :background)
+                               (when (and (equal (plist-get content :name) "git")
+                                          (plist-get content :summary))
+                                 '(:operation :summary))))
+              (annotate? (and approval-text t))
+              (show-breakdown? (or (> (length commands) 1)
+                                   (and annotate?
+                                        (seq-some (lambda (cmd) (not (plist-get cmd :approvalKey)))
+                                                  commands))))
+              (raw-face (if (= 1 (length commands))
+                            ;; Single command: the raw line is the command itself,
+                            ;; so it carries the approval-state color directly.
+                            (eca-chat--shell-command-state-face (elt commands 0) approved?)
+                          'eca-chat--tool-call-argument-value-face)))
+         (concat (propertize "$ " 'font-lock-face 'eca-chat-shell-command-breakdown-prefix-face)
+                 (propertize raw-command
+                             'font-lock-face raw-face
+                             'eca-no-fontify t)
+                 (when show-breakdown?
+                   (concat "\n\n"
+                           (mapconcat #'identity
+                                      (seq-map-indexed
+                                       (lambda (cmd idx)
+                                         (eca-chat--shell-command-breakdown-line
+                                          cmd (if (zerop idx) "$ " "↳ ") annotate? approved?))
+                                       commands)
+                                      "\n")))
+                 (when (and work-dir (not (string-empty-p work-dir)))
+                   (concat "\n" (propertize (concat "in " work-dir)
+                                            'font-lock-face 'eca-chat--tool-call-table-key-face)))
+                 (when background
+                   (concat "\n" (propertize (format "background: %s" background)
+                                            'font-lock-face 'eca-chat--tool-call-table-key-face)))
+                 (eca-chat--content-table (eca-chat--extra-argument-rows args handled))
+                 (when (and output-text (not (string-empty-p output-text)))
+                   (concat "\n" (eca-chat--content-table `(("Output" . ,output-text))))))))
      nil
      parent-id)))
 
@@ -6091,15 +6111,15 @@ auto-allowed or manually approved), coloring commands accordingly."
      (eca-chat--tool-call-label-with-status
       (propertize label 'font-lock-face 'eca-chat-mcp-tool-call-label-face)
       status time)
-     (eca-chat--tool-call-body
-      (eca-chat--content-table
-       `(("Tool"   . ,name)
-         ("Server" . ,server)
-         ("Arguments" . ,arguments)
-         ("Json output" . ,(concat "\n"
-                                   (eca-chat--tool-call-code
-                                    (string-join jsons "\n")
-                                    "javascript" 'js-mode))))))
+     (eca-chat--lazy-tool-call-body
+       (eca-chat--content-table
+        `(("Tool"   . ,name)
+          ("Server" . ,server)
+          ("Arguments" . ,arguments)
+          ("Json output" . ,(concat "\n"
+                                    (eca-chat--tool-call-code
+                                     (string-join jsons "\n")
+                                     "javascript" 'js-mode))))))
      nil
      parent-id)))
 
@@ -6175,28 +6195,30 @@ Append STATUS symbol.  Optional PARENT-ID for nested rendering."
           (when (eca-chat--expandable-set-prefixes existing-ov new-label)
             (eca-chat--expandable-repaint-bar existing-ov old-bar-face))
           (save-excursion
-            (goto-char (overlay-start existing-ov))
-            (delete-region (point) (1- (overlay-start ov-content)))
-            (eca-chat--insert
-             (eca-chat--propertize-unset
-              (eca-chat--propertize-only-first-word
-               new-label
-               'line-prefix (eca-chat--expandable-label-prefix
-                             existing-ov has-content? open?))
-              'help-echo "mouse-1 / RET / tab: expand/collapse"))
+            (eca-chat--without-undo
+              (goto-char (overlay-start existing-ov))
+              (delete-region (point) (1- (overlay-start ov-content)))
+              (eca-chat--insert
+               (eca-chat--propertize-unset
+                (eca-chat--propertize-only-first-word
+                 new-label
+                 'line-prefix (eca-chat--expandable-label-prefix
+                               existing-ov has-content? open?))
+                'help-echo "mouse-1 / RET / tab: expand/collapse")))
             (eca-chat--expandable-paint-label existing-ov)))
       ;; No children yet — safe to replace the full content body
       (eca-chat--update-expandable-content
        id
        new-label
-       (eca-chat--content-table
-        `(("Agent" . ,agent-name)
-          ("Model" . ,model)
-          ,@(when variant `(("Variant" . ,variant)))
-          ,@(eca-chat--extra-argument-rows
-             args '(:agent :task :activity :chat_id :model :variant))
-          ,@(when task `(("Task" . ,(concat task "\n\n"))))
-          ,@(when output-text `(("Output" . ,(concat "\n" output-text))))))
+       (lambda ()
+         (eca-chat--content-table
+          `(("Agent" . ,agent-name)
+            ("Model" . ,model)
+            ,@(when variant `(("Variant" . ,variant)))
+            ,@(eca-chat--extra-argument-rows
+               args '(:agent :task :activity :chat_id :model :variant))
+            ,@(when task `(("Task" . ,(concat task "\n\n"))))
+            ,@(when output-text `(("Output" . ,(concat "\n" output-text)))))))
        nil
        parent-id))
     ;; Store status and label on the overlay so we can update them later
@@ -6227,15 +6249,16 @@ Rebuilds the steps-info string with current usage and updates the overlay."
            (has-content? (not (eca-chat--expandable-content-empty-p ov-content))))
       (overlay-put ov-label 'eca-chat--tool-call-steps-info steps-info)
       (save-excursion
-        (goto-char (overlay-start ov-label))
-        (delete-region (point) (1- (overlay-start ov-content)))
-        (eca-chat--insert
-         (eca-chat--propertize-unset
-          (eca-chat--propertize-only-first-word
-           new-label
-           'line-prefix (eca-chat--expandable-label-prefix
-                         ov-label has-content? open?))
-          'help-echo "mouse-1 / RET / tab: expand/collapse")))
+        (eca-chat--without-undo
+          (goto-char (overlay-start ov-label))
+          (delete-region (point) (1- (overlay-start ov-content)))
+          (eca-chat--insert
+           (eca-chat--propertize-unset
+            (eca-chat--propertize-only-first-word
+             new-label
+             'line-prefix (eca-chat--expandable-label-prefix
+                           ov-label has-content? open?))
+            'help-echo "mouse-1 / RET / tab: expand/collapse"))))
       (eca-chat--expandable-paint-label ov-label))))
 
 (defun eca-chat--mark-tool-call-approval-resolved (id)
@@ -6289,15 +6312,16 @@ Only updates the label line, preserving all nested child content."
       (when (eca-chat--expandable-set-prefixes ov-label new-label)
         (eca-chat--expandable-repaint-bar ov-label old-bar-face))
       (save-excursion
-        (goto-char (overlay-start ov-label))
-        (delete-region (point) (1- (overlay-start ov-content)))
-        (eca-chat--insert
-         (eca-chat--propertize-unset
-          (eca-chat--propertize-only-first-word
-           new-label
-           'line-prefix (eca-chat--expandable-label-prefix
-                         ov-label has-content? open?))
-          'help-echo "mouse-1 / RET / tab: expand/collapse")))
+        (eca-chat--without-undo
+          (goto-char (overlay-start ov-label))
+          (delete-region (point) (1- (overlay-start ov-content)))
+          (eca-chat--insert
+           (eca-chat--propertize-unset
+            (eca-chat--propertize-only-first-word
+             new-label
+             'line-prefix (eca-chat--expandable-label-prefix
+                           ov-label has-content? open?))
+            'help-echo "mouse-1 / RET / tab: expand/collapse"))))
       (eca-chat--expandable-paint-label ov-label))))
 
 (defun eca-chat--task-tool-call-p (content)
@@ -6663,12 +6687,12 @@ the job instead of the time it took, see
           (eca-chat--tool-call-label-with-status
            (propertize label 'font-lock-face 'eca-chat-mcp-tool-call-label-face)
            status time)
-          (eca-chat--tool-call-body
-           (eca-chat--content-table
-            `(("Tool"   . ,name)
-              ("Server" . ,server)
-              ("Arguments" . ,args)
-              ("Output" . ,output-text))))
+          (eca-chat--lazy-tool-call-body
+            (eca-chat--content-table
+             `(("Tool"   . ,name)
+               ("Server" . ,server)
+               ("Arguments" . ,args)
+               ("Output" . ,output-text))))
           nil
           parent-id)))))
 
@@ -6904,8 +6928,7 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
              (eca-chat--expandable-text-append args argsText)
              ;; Only update UI when throttling permits
              (when should-update-ui-p
-               (let* ((new-content (eca-chat--expandable-text-string args))
-                      (label-face (if subagent?
+               (let* ((label-face (if subagent?
                                       'eca-chat-subagent-tool-call-label-face
                                     'eca-chat-mcp-tool-call-label-face))
                       (status (eca-chat--tool-call-status-symbol 'running))
@@ -6915,23 +6938,24 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                                      " " status))
                       ;; Tag body and accumulated content with `eca-no-fontify' so
                       ;; the custom `font-lock-fontify-region-function' skips them
-                      ;; while the tool args are still streaming (#234).  The
-                      ;; property travels through `eca-chat--insert' and
-                      ;; `eca-chat--update-expandable-content' to every code
-                      ;; path that lands the body in the buffer; the `toolCalled'
-                      ;; arm later reinserts un-tagged final content, so jit-lock
-                      ;; refontifies normally on the next redisplay.
+                      ;; while the tool args are still streaming (#234).  Defer
+                      ;; joining `args' until the block is opened.
                       (body (if subagent?
-                                (eca-chat--content-table `())
-                              (propertize
-                               (eca-chat--content-table
-                                `(("Tool" . ,name)
-                                  ("Server" . ,server)
-                                  ("Arguments" . ,new-content)))
-                               'eca-no-fontify t)))
-                      (update-content (if subagent?
-                                          body
-                                        (propertize new-content 'eca-no-fontify t))))
+                                ""
+                              (lambda ()
+                                (propertize
+                                 (eca-chat--content-table
+                                  `(("Tool" . ,name)
+                                    ("Server" . ,server)
+                                    ("Arguments" . ,(eca-chat--expandable-text-string args))))
+                                 'eca-no-fontify t))))
+                      (update-content (cond
+                                       (subagent? "")
+                                       ((eca-chat--expandable-text-empty-p args) "")
+                                       (t (lambda ()
+                                            (propertize
+                                             (eca-chat--expandable-text-string args)
+                                             'eca-no-fontify t))))))
                  (if (eca-chat--get-expandable-content id)
                      ;; Update with accumulated content, not just this chunk
                      (eca-chat--update-expandable-content
@@ -6979,11 +7003,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                  (eca-chat--tool-call-label-with-status
                   (propertize label 'font-lock-face 'eca-chat-mcp-tool-call-label-face)
                   status approval-text)
-                 (eca-chat--tool-call-body
-                  (eca-chat--content-table
-                   `(("Tool" . ,name)
-                     ("Server" . ,server)
-                     ("Arguments" . ,args))))
+                 (eca-chat--lazy-tool-call-body
+                   (eca-chat--content-table
+                    `(("Tool" . ,name)
+                      ("Server" . ,server)
+                      ("Arguments" . ,args))))
                  nil
                  parent-tool-call-id)))
            ;; Mark this ID as having received toolCallRun so that any late-arriving
@@ -7038,11 +7062,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                  (concat (propertize label 'font-lock-face 'eca-chat-mcp-tool-call-label-face)
                          (eca-chat--tool-call-progress-info (plist-get content :progress))
                          " " status elapsed-time)
-                 (eca-chat--tool-call-body
-                  (eca-chat--content-table
-                   `(("Tool" . ,name)
-                     ("Server" . ,server)
-                     ("Arguments" . ,args))))
+                 (eca-chat--lazy-tool-call-body
+                   (eca-chat--content-table
+                    `(("Tool" . ,name)
+                      ("Server" . ,server)
+                      ("Arguments" . ,args))))
                  nil
                  parent-tool-call-id)))
            (eca-chat--mark-tool-call-approval-resolved id)
@@ -7068,9 +7092,13 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
            ;; The job it started outlives it, which its label keeps telling.
            (when (plist-get details :background)
              (eca-chat--track-background-job session content parent-tool-call-id roots))
+           ;; Collapse before rendering when shrinking on completion so
+           ;; a previously open block does not materialize and fontify a
+           ;; body that is about to be hidden immediately.
+           (when eca-chat-shrink-called-tools
+             (eca-chat--expandable-content-toggle id t t))
            (eca-chat--render-called-tool-call session content parent-tool-call-id roots)
            (when eca-chat-shrink-called-tools
-             (eca-chat--expandable-content-toggle id t t)
              (eca-chat--ensure-prompt-visible))
            (eca-chat--mark-tool-call-approval-resolved id)
            ;; Keep parent pending while sibling approvals remain pending
@@ -7106,10 +7134,10 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                  (eca-chat--tool-call-label-with-status
                   (propertize label 'font-lock-face 'eca-chat-mcp-tool-call-label-face)
                   status)
-                 (eca-chat--tool-call-body
-                  (eca-chat--content-table `(("Tool" . ,name)
-                                             ("Server" . ,server)
-                                             ("Arguments" . ,args))))
+                 (eca-chat--lazy-tool-call-body
+                   (eca-chat--content-table `(("Tool" . ,name)
+                                              ("Server" . ,server)
+                                              ("Arguments" . ,args))))
                  nil
                  parent-tool-call-id)))
            (eca-chat--mark-tool-call-approval-resolved id)
@@ -7339,7 +7367,8 @@ Shown at the top of the buffer only when an older page is available
         (size (buffer-size)))
     (save-excursion
       (when-let* ((region (eca-chat--load-older-control-region)))
-        (delete-region (car region) (cdr region)))
+        (eca-chat--without-undo
+          (delete-region (car region) (cdr region))))
       (when eca-chat--history-before-cursor
         (goto-char (point-min))
         ;; The first block of the chat must start after the control.
@@ -7450,7 +7479,8 @@ Needed after inserting text above them, as they are plain numbers."
           (when-let* ((id (overlay-get o 'eca-chat--expandable-content-id)))
             (remhash id eca-chat-expandable--id->ov))
           (delete-overlay o)))
-      (delete-region start end))
+      (eca-chat--without-undo
+        (delete-region start end)))
     ;; Like `eca-chat--mark-header', point at the end of the last
     ;; user message, where its response starts.
     (setq-local eca-chat--last-user-message-pos
@@ -7919,9 +7949,10 @@ Used as fallback when no toolCallId is available."
           (inhibit-read-only t))
       (delete-overlay ov)
       (save-excursion
-        (goto-char start)
-        (delete-region start end)
-        (eca-chat--insert text)))))
+        (eca-chat--without-undo
+          (goto-char start)
+          (delete-region start end)
+          (eca-chat--insert text))))))
 
 (defun eca-chat--settle-question (question result response)
   "Settle pending QUESTION, showing RESULT and sending RESPONSE.
