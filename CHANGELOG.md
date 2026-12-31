@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bugfix: the MCPs settings tab no longer opens a tiny `:height 0.3` font for row spacers, which permanently lowered Emacs's display-wide minimum font metrics and inflated glyph matrices across all windows.
 - Bugfix: loading older messages could hide parts of the chat or fail when a tool call and its result were on different pages.
 - Set `eca-chat-show-tool-call-status-symbols` to show status symbols alongside colored tool call bars and in background job buttons.
 - Show how long the current chat status has been displayed. The spinner keeps ticking while you work in another buffer without clearing prompt undo history. Tool calls that ran for less than a second no longer show `0s`.
