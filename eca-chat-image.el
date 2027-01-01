@@ -24,7 +24,7 @@
 (declare-function eca-chat--insert "eca-chat")
 (declare-function eca-chat--content-insertion-point "eca-chat")
 (declare-function eca-chat--ensure-empty-line-before "eca-chat")
-(declare-function eca-chat--add-text-content "eca-chat")
+(declare-function eca-chat--add-paragraph "eca-chat")
 (declare-function eca-chat--action-button "eca-chat")
 (declare-function eca-chat--protect-non-prompt "eca-chat")
 
@@ -708,8 +708,8 @@ Either way the image is a block, with an empty line on each side."
               (overlay-put ov 'mouse-face 'highlight)
               (overlay-put ov 'help-echo #'eca-chat--image-help-echo)
               (overlay-put ov 'keymap (eca-chat--inline-image-keymap ov))))
-        (eca-chat--add-text-content
-         (concat (eca-chat--image-fallback-string image-content) "\n\n"))))))
+        (eca-chat--add-paragraph
+         (eca-chat--image-fallback-string image-content))))))
 
 (defun eca-chat--image-file-p (path)
   "Return non-nil when PATH has an image file extension."

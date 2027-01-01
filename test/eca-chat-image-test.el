@@ -29,7 +29,6 @@
 Caller must kill it."
   (let ((buf (generate-new-buffer " *test-chat-image*")))
     (with-current-buffer buf
-      (insert "\n")
       (eca-chat--insert-prompt-string)
       (setq major-mode 'eca-chat-mode)
       (setq-local eca-chat--id "chat-1")

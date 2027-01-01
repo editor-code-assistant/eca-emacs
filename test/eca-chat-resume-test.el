@@ -25,7 +25,6 @@ running a prompt and :closed for a chat a restart closed."
                  (format " *eca-chat-resume-test:%s*" id))))
     (push buffer eca-chat-resume-test--buffers)
     (with-current-buffer buffer
-      (insert "\n")
       (eca-chat--insert-prompt-string)
       (setq major-mode 'eca-chat-mode)
       (setq-local eca-chat--id id)

@@ -159,8 +159,9 @@ displays able to show one, and braille elsewhere, e.g. terminals."
   :group 'eca)
 
 
-(defcustom eca-chat-prompt-separator "\n---"
-  "The separator text between chat and prompt area."
+(defcustom eca-chat-prompt-separator "---"
+  "The separator text between chat and prompt area.
+An empty line always precedes it, newlines starting it are ignored."
   :type 'string
   :group 'eca)
 
@@ -2413,17 +2414,17 @@ nothing can be remembered."
 
 (defun eca-chat--insert-prompt-string ()
   "Insert the prompt and context string adding overlay metadatas."
-  (let ((prompt-area-ov (make-overlay (line-beginning-position) (1+ (line-beginning-position)) (current-buffer))))
-    (overlay-put prompt-area-ov 'eca-chat-prompt-area t))
-  (eca-chat--insert eca-chat-prompt-separator)
+  (let ((start (point))
+        (separator (string-trim-left eca-chat-prompt-separator "\n+")))
+    (eca-chat--insert (if (string-empty-p separator) " " separator))
+    ;; The chat grows right before it, so it must not be empty.
+    (overlay-put (make-overlay start (1+ start) nil t) 'eca-chat-prompt-area t))
   (let ((task-area-ov (make-overlay (1+ (point)) (line-end-position) (current-buffer) nil t)))
     (overlay-put task-area-ov 'eca-chat-task-area t)
     (eca-chat--insert " ")
     (move-overlay task-area-ov (overlay-start task-area-ov) (1- (overlay-end task-area-ov))))
-  (let ((progress-area-ov (make-overlay (1+ (point)) (line-end-position) (current-buffer) nil t)))
-    (overlay-put progress-area-ov 'eca-chat-progress-area t)
-    (eca-chat--insert "\n")
-    (move-overlay progress-area-ov (overlay-start progress-area-ov) (1- (overlay-end progress-area-ov))))
+  (eca-chat--insert "\n")
+  (overlay-put (make-overlay (point) (point)) 'eca-chat-progress-area t)
   (let ((context-area-ov (make-overlay (line-beginning-position) (line-end-position) (current-buffer) nil t)))
     (overlay-put context-area-ov 'eca-chat-context-area t)
     (eca-chat--insert (propertize eca-chat-context-prefix 'font-lock-face 'eca-chat-context-unlinked-face))
@@ -2449,10 +2450,9 @@ prefix replaces `>' while the prompt answers a question."
 (defun eca-chat--prompt-block-broken-p ()
   "Return non-nil when the prompt block markup is corrupted.
 Checks that the separator, progress, context and prompt overlays
-exist, that the progress area ends before the context line, that
-the context line ends before the prompt field starts and that the
-prompt field starts a line.  Edits crossing the block break these
-invariants (see #305)."
+exist, that the context line comes after the progress area and ends
+before the prompt field starts, and that both start a line.  Edits
+crossing the block break these invariants (see #305)."
   (let ((area-ov (eca-chat--prompt-area-ov))
         (progress-ov (eca-chat--prompt-progress-field-ov))
         (context-ov (eca-chat--prompt-context-field-ov))
@@ -2460,7 +2460,8 @@ invariants (see #305)."
     (or (not (and area-ov progress-ov context-ov prompt-ov))
         ;; The transient area renders in between, see
         ;; `eca-chat--refresh-transient-area'.
-        (>= (overlay-end progress-ov) (overlay-start context-ov))
+        (> (overlay-end progress-ov) (overlay-start context-ov))
+        (not (eq (char-before (overlay-start context-ov)) ?\n))
         (let ((prompt-start (overlay-start prompt-ov)))
           (or (>= (overlay-end context-ov) prompt-start)
               (not (eq (char-before prompt-start) ?\n)))))))
@@ -2471,6 +2472,8 @@ Deletes everything from the first prompt block overlay to the end
 of the buffer, drops the block overlays and re-inserts a fresh
 separator, task, progress, context and prompt structure.
 Recovery path for a corrupted prompt block (see #305)."
+  ;; Its overlays would stay in the chat and take the next task update.
+  (eca-chat--remove-expandable-content eca-chat--task-block-id)
   (let* ((inhibit-read-only t)
          (ovs (delq nil (list (eca-chat--prompt-area-ov)
                               (eca-chat--task-area-ov)
@@ -2482,8 +2485,10 @@ Recovery path for a corrupted prompt block (see #305)."
     (eca-chat--invalidate-overlay-caches)
     (delete-region (or start (point-max)) (point-max))
     (goto-char (point-max))
-    (unless (bolp) (eca-chat--insert "\n"))
+    (unless (eca-chat--open-text-p)
+      (goto-char (eca-chat--ensure-empty-line-before (point))))
     (eca-chat--insert-prompt-string)
+    (eca-chat--render-task-widget)
     (eca-chat--refresh-context)
     (eca-chat--refresh-transient-area)
     (eca-chat--set-prompt (or prompt-text ""))))
@@ -2526,7 +2531,6 @@ Recovery path for a corrupted prompt block (see #305)."
   (clrhash eca-chat--subagent-usage)
   (eca-chat--background-job-timer-stop)
   (setq-local eca-chat--background-jobs nil)
-  (eca-chat--insert "\n")
   (eca-chat--insert-prompt-string)
   (eca-chat--refresh-context)
   (when new-prompt-content
@@ -2692,7 +2696,6 @@ LOADING can be t (loading), \\='stopping (stop in progress), or nil (idle)."
                                          (with-current-buffer buf
                                            (when (eq eca-chat--chat-loading 'stopping)
                                              (eca-chat--spinner-stop)
-                                             (eca-chat--refresh-progress buf)
                                              (eca-chat--set-chat-loading session nil)))))))))
       (_
        ;; nil — full stop
@@ -2836,13 +2839,23 @@ prompt area.")
   "Return the point where new chat content should be inserted.
 When `eca-chat--insertion-point-override' is set, returns its position
 \(used to prepend older history above existing content); otherwise the
-position just before the prompt area start.  When the prompt area
-overlay is missing (inconsistent buffer state, see #283), falls back
-to `point-max' so callers never receive nil."
+start of the prompt area, after the empty line the chat ends with.
+When the prompt area overlay is missing (inconsistent buffer state,
+see #283), falls back to `point-max' so callers never receive nil."
   (or (and eca-chat--insertion-point-override
            (marker-position eca-chat--insertion-point-override))
-      (-some-> (eca-chat--prompt-area-start-point) (1-))
+      (eca-chat--prompt-area-start-point)
       (point-max)))
+
+(defun eca-chat--open-text-p ()
+  "Return non-nil when the chat ends with text that may go on."
+  (let ((pos (eca-chat--content-insertion-point)))
+    (and (> pos (point-min))
+         (get-text-property (1- pos) 'eca-chat--open-text))))
+
+(defun eca-chat--content-end-point ()
+  "Return where the text ending the chat ends, or its insertion point."
+  (- (eca-chat--content-insertion-point) (if (eca-chat--open-text-p) 2 0)))
 
 (defun eca-chat--load-older-control-region ()
   "Return (BEG . END) of the load-older control, or nil when absent.
@@ -2860,11 +2873,13 @@ Just after the load-older control when present, else the top of the buffer."
 
 (defun eca-chat--read-only-end-point ()
   "Return the position where the read-only region ends.
-This is the start of the progress area, so the history, the
-separator and the task area are all read-only while the progress,
-context and prompt input stay editable.  Falls back to the prompt
-area start when the progress overlay does not exist yet."
-  (or (-some-> (eca-chat--prompt-progress-field-ov) (overlay-start))
+This is the end of the line before the progress area, so the history,
+the separator and the task area are all read-only while the progress,
+context and prompt input stay editable.  Its newline stays editable
+too, as font-lock drops the `rear-nonsticky' that lets text go right
+after a read-only one.  Falls back to the prompt area start when the
+progress overlay does not exist yet."
+  (or (-some-> (eca-chat--prompt-progress-field-ov) (overlay-start) (1-))
       (eca-chat--prompt-area-start-point)))
 
 (defun eca-chat--protect-non-prompt (&optional from to)
@@ -3465,49 +3480,54 @@ Commands the client runs itself, like /resume, run instead, see
   (eca-chat--refresh-transient-area))
 
 (defun eca-chat--transient-segment-loading ()
-  "Return the loading/stop segment, or nil when idle.
+  "Return the end of the status line, or nil when idle.
+That is the stop button, unless the prompt is stopping already.
 Also returned while a question is pending so the prompt can be
 stopped even if the chat reports idle awaiting the answer."
-  (when (or (eq eca-chat--chat-loading t)
-            eca-chat--pending-questions)
-    (concat (propertize eca-chat-prompt-prefix-loading
-                        'font-lock-face 'default)
-            (eca-buttonize
-             eca-chat-mode-map
-             (propertize "stop" 'font-lock-face 'eca-chat-prompt-stop-face)
-             (lambda () (eca-chat--stop-prompt (eca-session))))
+  (when (or eca-chat--chat-loading eca-chat--pending-questions)
+    (concat (when (or (eq eca-chat--chat-loading t)
+                      eca-chat--pending-questions)
+              ;; The space keeps the status off the face of the button.
+              (concat " " (eca-buttonize
+                           eca-chat-mode-map
+                           (propertize "stop" 'font-lock-face 'eca-chat-prompt-stop-face)
+                           (lambda () (eca-chat--stop-prompt (eca-session))))))
             "\n")))
 
 (defvar eca-chat-transient-area-segments
-  '(eca-chat--transient-segment-loading
-    eca-chat--transient-segment-steered
+  '(eca-chat--transient-segment-steered
     eca-chat--transient-segment-queued)
   "Ordered list of zero-arg functions returning a propertized string or nil.
 Each non-nil result is rendered on its own line, top to bottom, between
-the progress area and the context line, so the controls of the running
+the status line and the context line, so the controls of the running
 prompt sit below its status while the context line stays right above
 the prompt input (#322).  Add a new function here to make a new
 dynamic line appear in that region.")
 
 (defun eca-chat--refresh-transient-area ()
   "Re-render the transient area between progress and context line.
-Iterates `eca-chat-transient-area-segments', concatenating each
-segment's non-nil string result.  Uses `insert-before-markers' so
-the context-area overlay's start advances past inserted content."
+Ends the status line, see `eca-chat--transient-segment-loading', then
+iterates `eca-chat-transient-area-segments', concatenating each
+segment's non-nil string result, then an empty line.  Uses
+`insert-before-markers' so the context-area overlay's start advances
+past inserted content."
   (when-let* ((progress-ov (eca-chat--prompt-progress-field-ov))
               (context-ov (eca-chat--prompt-context-field-ov)))
     (save-excursion
-      (let ((start (1+ (overlay-end progress-ov)))
+      (let ((start (overlay-start progress-ov))
             (end (overlay-start context-ov)))
         ;; An edit that crossed the prompt block markup can invert
         ;; these bounds; skip instead of signaling (see #305).
         (when (<= start end)
           (delete-region start end)
           (goto-char start)
-          (dolist (seg eca-chat-transient-area-segments)
-            (when-let* ((str (funcall seg)))
-              (insert-before-markers str)))
-          (setq-local buffer-undo-list nil))))))
+          (when-let* ((segments (delq nil (cons (eca-chat--transient-segment-loading)
+                                                (mapcar #'funcall eca-chat-transient-area-segments)))))
+            (apply #'insert-before-markers segments)
+            (insert-before-markers "\n")
+            (move-overlay progress-ov start start))
+          (setq-local buffer-undo-list nil))))
+    (eca-chat--refresh-progress (current-buffer))))
 
 (defun eca-chat--steer-prompt (session prompt)
   "Steer the running prompt for SESSION by injecting PROMPT at the next LLM turn."
@@ -4040,10 +4060,8 @@ Once the line tells the time or speed of a turn that ended, the mode
 line leaves them out, see `eca-chat--turn-usage-told'."
   (when-let* ((line (eca-chat--turn-usage-line content)))
     (eca-chat--refresh-copy-scopes)
-    (let ((bol? (save-excursion
-                  (goto-char (eca-chat--content-insertion-point))
-                  (bolp))))
-      (eca-chat--add-text-content (concat (unless bol? "\n") line "\n")))
+    (eca-chat--add-text-content (concat (when (eca-chat--open-text-p) "\n") line))
+    (eca-chat--ensure-empty-line-before (eca-chat--content-insertion-point))
     ;; The server tells what a turn used after telling it ended
     ;; (`chat/statusChanged' idle), when a queued prompt may already
     ;; run the next turn, whose time and speed the mode line keeps
@@ -4790,12 +4808,11 @@ One line each, in the order of their first citation, left out of the
 copy of the answer."
   (when-let* ((sources (reverse eca-chat--turn-sources)))
     (setq-local eca-chat--turn-sources nil)
-    (eca-chat--ensure-empty-line-before (eca-chat--content-insertion-point))
     (eca-chat--refresh-copy-scopes)
     (setq-local eca-chat--last-response-copy-start nil)
     (setq-local eca-chat--last-response-copy-kind 'break)
     ;; Not as markdown, which would drop the hover help and highlight.
-    (eca-chat--add-text-content
+    (eca-chat--add-paragraph
      (propertize
       (mapconcat (-lambda ((url . title))
                    (make-text-button
@@ -5103,7 +5120,7 @@ the scope."
 (defun eca-chat--refresh-response-copy-scope (&optional from to)
   "Refresh the copy scope for assistant response between FROM and TO."
   (let* ((start (or from eca-chat--last-response-copy-start))
-         (end (or to (eca-chat--content-insertion-point))))
+         (end (or to (eca-chat--content-end-point))))
     (when (and start end (< start end)
                (not (string-empty-p
                      (string-trim
@@ -5177,24 +5194,35 @@ With prefix argument LATEST, copy the latest assistant response."
 (defun eca-chat--refresh-copy-scopes ()
   "Refresh copy scopes for the latest assistant response."
   (let ((start eca-chat--last-response-copy-start)
-        (end (eca-chat--content-insertion-point)))
+        (end (eca-chat--content-end-point)))
     (when (and start end (< start end))
       (eca-chat--refresh-response-copy-scope start end)
-      (eca-chat--refresh-code-copy-scopes
-       start (eca-chat--content-insertion-point)))))
+      (eca-chat--refresh-code-copy-scopes start end))))
 
 (defun eca-chat--add-text-content (text &optional overlay-key overlay-value)
   "Add TEXT to the chat current position.
-Add a overlay before with OVERLAY-KEY = OVERLAY-VALUE if passed."
+Add a overlay before with OVERLAY-KEY = OVERLAY-VALUE if passed.
+TEXT continues the text the chat ends with, if any, else an empty line
+is added after it."
   (save-excursion
-    (goto-char (eca-chat--content-insertion-point))
+    (goto-char (eca-chat--content-end-point))
     (when overlay-key
       (let ((ov (make-overlay (point) (point) (current-buffer))))
         (overlay-put ov overlay-key overlay-value)
         (when (eq overlay-key 'eca-chat--user-message-id)
           (overlay-put ov 'eca-chat--timestamp (float-time)))))
-    (eca-chat--insert text)
+    (let ((new? (not (or (string-empty-p text) (eca-chat--open-text-p)))))
+      (eca-chat--insert text)
+      (when new?
+        (save-excursion
+          (eca-chat--insert (propertize "\n\n" 'eca-chat--open-text t)))))
     (point)))
+
+(defun eca-chat--add-paragraph (text)
+  "Add TEXT to the chat, apart from the text before and after it."
+  (save-excursion
+    (goto-char (eca-chat--ensure-empty-line-before (eca-chat--content-insertion-point)))
+    (eca-chat--insert text "\n\n")))
 
 (defun eca-chat--stream-buffering-enabled-p ()
   "Return non-nil when assistant stream text must be buffered."
@@ -5423,19 +5451,33 @@ workspace ROOTS."
 
 
 (defun eca-chat--refresh-progress (chat-buffer)
-  "Refresh the progress indicator in CHAT-BUFFER, if present."
+  "Refresh the progress indicator in CHAT-BUFFER, if present.
+It starts the line that `eca-chat--transient-segment-loading' ends."
   (when (buffer-live-p chat-buffer)
     (with-current-buffer chat-buffer
       (when-let* ((ov (eca-chat--prompt-progress-field-ov)))
-        ;; Editing the buffer on every tick would clear the prompt's undo history.
-        (overlay-put ov 'before-string
-                     (unless (string-empty-p eca-chat--progress-text)
-                       (concat (propertize (concat "\n" eca-chat--progress-text)
-                                           'face 'eca-chat-system-messages-face)
-                               ;; Keep the time still as the spinner moves (#268).
-                               (format "%-3s" eca-chat--spinner-string)
-                               (when eca-chat--progress-start-time
-                                 (eca-chat--elapsed-time-string eca-chat--progress-start-time)))))))))
+        (let* ((line? (or eca-chat--chat-loading eca-chat--pending-questions))
+               ;; Without a face it would take the one of the text after it.
+               (plain (lambda (text) (propertize text 'face 'default)))
+               (status (unless (string-empty-p eca-chat--progress-text)
+                         (concat
+                          (propertize eca-chat--progress-text
+                                      'face 'eca-chat-system-messages-face)
+                          ;; Keep the time still as the spinner moves (#268).
+                          (funcall plain (format "%-3s" eca-chat--spinner-string))
+                          (when eca-chat--progress-start-time
+                            (eca-chat--elapsed-time-string eca-chat--progress-start-time))
+                          (funcall plain " ")))))
+          ;; Editing the buffer on every tick would clear the prompt's undo history.
+          (overlay-put ov 'before-string
+                       (when (or line? status)
+                         (concat
+                          ;; The server starts some with it, like the retry ones.
+                          (unless (string-prefix-p eca-chat-prompt-prefix-loading
+                                                   eca-chat--progress-text)
+                            (funcall plain eca-chat-prompt-prefix-loading))
+                          status
+                          (unless line? (funcall plain "\n\n"))))))))))
 
 (defun eca-chat--go-to-overlay (ov-key range-min range-max first?)
   "Navigate to overlay matching OV-KEY in RANGE-MIN..RANGE-MAX.
@@ -5753,8 +5795,8 @@ CHILD, NAME, DOCSTRING and BODY are passed down."
     (when (eq 0 (length (string-trim (buffer-string))))
       (save-excursion
         (goto-char (point-min))
-        (eca-chat--insert "\n")
         (unless eca--chat-init-skip-welcome
+          (eca-chat--insert "\n")
           (eca-chat--insert-welcome-logo)
           (eca-chat--insert (propertize (eca--session-chat-welcome-message session)
                                         'font-lock-face 'eca-chat-welcome-face))
@@ -5763,7 +5805,8 @@ CHILD, NAME, DOCSTRING and BODY are passed down."
                              eca-chat-mode-map
                              (propertize "Resume a previous session"
                                          'font-lock-face 'eca-chat-resume-link-face)
-                             #'eca-chat-resume))
+                             #'eca-chat-resume)
+                            "\n\n")
           (setq-local eca-chat--welcome-shown t))
         (eca-chat--insert-prompt-string)))
 
@@ -6352,7 +6395,11 @@ APPROVAL-ID is the tool call whose approval prompt LABEL carries, if any."
   (if (eca-chat--get-expandable-content eca-chat--task-block-id)
       (eca-chat--update-expandable-content eca-chat--task-block-id label body)
     (eca-chat--add-expandable-content eca-chat--task-block-id label body nil
-                                      (overlay-start (eca-chat--task-area-ov))))
+                                      (overlay-start (eca-chat--task-area-ov)))
+    ;; The task area already ends with an empty line, drop the block's.
+    (let ((block-end (eca-chat--expandable-block-end eca-chat--task-block-id)))
+      (delete-region (1- block-end) block-end)
+      (setq-local buffer-undo-list nil)))
   (overlay-put (eca-chat--get-expandable-content eca-chat--task-block-id)
                'eca-chat--task-approval-id approval-id))
 
@@ -6436,9 +6483,12 @@ SPACING-LINE-PREFIX build the approval prompt for the tool call id."
   "Insert newlines at POS so that an empty line precedes it.
 Does nothing at the start of the chat, after the load-older control,
 or when the previous line is already empty.  Return the position after
-the inserted newlines."
+the inserted newlines.  Text ending at POS is not continued anymore."
   (save-excursion
     (goto-char pos)
+    (with-silent-modifications
+      (remove-text-properties (max (point-min) (1- pos)) pos
+                              '(eca-chat--open-text nil)))
     (unless (or (bobp) (get-text-property (1- pos) 'eca-chat-load-older))
       (cond
        ((not (bolp)) (eca-chat--insert "\n\n"))
@@ -6757,34 +6807,22 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 (unless eca-chat--insertion-point-override
                   (eca-chat--ensure-prompt-visible t)))))
            ("system"
-            ;; Older servers pad notices.  A turn may end with one, so
-            ;; what follows it adds the empty line.
-            (let ((text (string-trim text "\\(?:[ \t\r]*\n\\)+" "[ \t\r\n]+")))
+            ;; Older servers pad notices.
+            (let ((text (propertize
+                         (string-trim text "\\(?:[ \t\r]*\n\\)+" "[ \t\r\n]+")
+                         'font-lock-face 'eca-chat-system-messages-face)))
               (unless (string-empty-p text)
                 (if parent-tool-call-id
-                    (eca-chat--append-expandable-paragraph
-                     parent-tool-call-id
-                     (propertize text 'font-lock-face 'eca-chat-system-messages-face))
-                  (eca-chat--ensure-empty-line-before
-                   (eca-chat--content-insertion-point))
-                  (eca-chat--add-text-content
-                   (propertize (concat text "\n")
-                               'font-lock-face 'eca-chat-system-messages-face
-                               'line-height 20))))))
+                    (eca-chat--append-expandable-paragraph parent-tool-call-id text)
+                  (eca-chat--add-paragraph text)))))
            (_
             (if parent-tool-call-id
                 ;; Subagent: append assistant text to the parent tool call content
                 (eca-chat--update-expandable-content
                  parent-tool-call-id nil text t)
-              ;; Unlike blocks, a notice leaves no empty line after itself.
-              (let ((pos (eca-chat--content-insertion-point)))
-                (when (and (> pos (point-min))
-                           (eq (get-text-property (1- pos) 'font-lock-face)
-                               'eca-chat-system-messages-face))
-                  (eca-chat--add-text-content "\n")))
               (unless (eq eca-chat--last-response-copy-kind 'text)
                 (setq-local eca-chat--last-response-copy-start
-                            (eca-chat--content-insertion-point)))
+                            (eca-chat--content-end-point)))
               (setq-local eca-chat--last-response-copy-kind 'text)
               (if (eca-chat--stream-buffering-enabled-p)
                   (eca-chat--stream-buffered-text text)
@@ -6870,8 +6908,13 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                                               nil parent-tool-call-id)))
       ("toolCallPrepare"
        (if (eca-chat--task-tool-call-p content)
-           (unless (eca-chat--get-expandable-content eca-chat--task-block-id)
-             (eca-chat--render-task-widget t))
+           (progn
+             ;; No block follows the text before it to end it.
+             (unless parent-tool-call-id
+               (eca-chat--ensure-empty-line-before
+                (eca-chat--content-insertion-point)))
+             (unless (eca-chat--get-expandable-content eca-chat--task-block-id)
+               (eca-chat--render-task-widget t)))
          (when-let* ((id (plist-get content :id))
                      (name (plist-get content :name))
                      (server (plist-get content :server))
@@ -7132,7 +7175,7 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
             (eca-chat--tool-call-elapsed-stop-all)
             (pcase eca-chat--chat-loading
               ('stopping
-               ;; Stopped prompt confirmed — minimal cleanup, no trailing newline
+               ;; Stopped prompt confirmed — minimal cleanup
                (when (timerp eca-chat--fontify-timer)
                  (cancel-timer eca-chat--fontify-timer)
                  (setq eca-chat--fontify-timer nil))
@@ -7145,17 +7188,11 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                 (point-max))
                (eca-chat--refresh-copy-scopes)
                (eca-chat--set-chat-loading session nil)
-               (eca-chat--refresh-progress chat-buffer)
                (eca-chat--send-steered-prompt session)
                (eca-chat--send-queued-prompt session)
                (run-hooks 'eca-chat-finished-hook))
               ('t
                ;; Normal completion
-               ;; The next prompt adds the empty line.
-               (unless (save-excursion
-                         (goto-char (eca-chat--content-insertion-point))
-                         (bolp))
-                 (eca-chat--add-text-content "\n"))
                (when (timerp eca-chat--fontify-timer)
                  (cancel-timer eca-chat--fontify-timer)
                  (setq eca-chat--fontify-timer nil))
@@ -7174,7 +7211,6 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                (eca-chat--align-tables)
                (eca-chat--beautify-tables)
                (eca-chat--set-chat-loading session nil)
-               (eca-chat--refresh-progress chat-buffer)
                (eca-chat--send-steered-prompt session)
                (eca-chat--send-queued-prompt session)
                (run-hooks 'eca-chat-finished-hook))
@@ -7184,11 +7220,10 @@ Must be called with `eca-chat--with-current-buffer' or equivalent."
                ;; started via `eca-chat--send-prompt', or after the 10s
                ;; stopping safety-timer already cleared the flag.  We still
                ;; clear the visible spinner / progress text and stop the
-               ;; elapsed timers, but intentionally skip the trailing
-               ;; newline, fontify and queued/steered-prompt dispatch so a
-               ;; duplicate `finished' (the case 19aa392 guarded against)
-               ;; still cannot insert a second newline or re-trigger a
-               ;; queued prompt.
+               ;; elapsed timers, but intentionally skip the fontify and
+               ;; queued/steered-prompt dispatch so a duplicate `finished'
+               ;; (the case 19aa392 guarded against) still cannot
+               ;; re-trigger a queued prompt.
                (eca-chat--refresh-progress chat-buffer)))))))
       ("usage"
        (progn
@@ -7767,6 +7802,11 @@ silently ignored."
       (eca-chat--with-current-buffer chat-buffer
         (pcase status
           ("running"
+           ;; A new turn starts a new text, even without a user message
+           ;; before it, like the follow-up of a hook.
+           (unless eca-chat--chat-loading
+             (eca-chat--ensure-empty-line-before
+              (eca-chat--content-insertion-point)))
            (eca-chat--set-chat-loading session t)
            (eca-chat-content-received session
                                       (list :chatId chat-id :role "system"
@@ -7896,8 +7936,7 @@ Used as fallback when no toolCallId is available."
   (save-excursion
     (goto-char (eca-chat--content-insertion-point))
     (eca-chat--insert
-     (concat "\n"
-             (eca-chat--question-label (plist-get question :question))
+     (concat (eca-chat--question-label (plist-get question :question))
              "\n"))
     (let ((block-start (point))
           (options (plist-get question :options)))

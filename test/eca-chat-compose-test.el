@@ -24,7 +24,6 @@
     (before-each
       (setq target-buffer (generate-new-buffer "*eca-compose-test-chat*"))
       (with-current-buffer target-buffer
-        (insert "\n")
         (eca-chat--insert-prompt-string)
         (setq major-mode 'eca-chat-mode)
         (setq-local eca-chat--id "chat-1"))
