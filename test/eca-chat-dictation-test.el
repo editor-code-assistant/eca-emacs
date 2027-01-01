@@ -305,7 +305,7 @@ Emacs draws a character with the first of FONTS having it."
 
       (it "shows the server's error and drops the dictation"
         (with-current-buffer buffer
-          (setq-local eca-chat--dictation-file (eca-chat-dictation-test--wav))
+          (setq-local eca-chat--dictation-file wav)
           (eca-chat--dictation-transcribe))
         (funcall (plist-get (eca-chat-dictation-test--request) :error-callback)
                  '(:type "error" :message "Your anthropic login can't transcribe audio."))
@@ -317,7 +317,7 @@ Emacs draws a character with the first of FONTS having it."
 
       (it "warns when the recording had no speech"
         (with-current-buffer buffer
-          (setq-local eca-chat--dictation-file (eca-chat-dictation-test--wav))
+          (setq-local eca-chat--dictation-file wav)
           (eca-chat--dictation-transcribe))
         (funcall (plist-get (eca-chat-dictation-test--request) :success-callback) '(:text ""))
         (expect 'eca-warn :to-have-been-called-with "No speech was heard in the recording")
@@ -325,25 +325,49 @@ Emacs draws a character with the first of FONTS having it."
 
       (it "ignores the answer of a cancelled transcription"
         (with-current-buffer buffer
-          (setq-local eca-chat--dictation-file (eca-chat-dictation-test--wav))
+          (setq-local eca-chat--dictation-file wav)
           (eca-chat--dictation-transcribe)
           (eca-chat-dictation-cancel))
         (funcall (plist-get (eca-chat-dictation-test--request) :success-callback) '(:text "too late"))
         (expect (eca-chat-dictation-test--prompt buffer) :to-equal ""))
 
-      (it "cancels a recording: nothing is transcribed and the recording is dropped"
+      (it "drops a cancelled recording once its recorder exits"
         (setq eca-chat-dictation-record-command (eca-chat-dictation-test--recorder wav 30))
         (with-current-buffer buffer
           (eca-chat-dictate)
-          (let ((process eca-chat--dictation-process)
-                (file eca-chat--dictation-file))
+          (let ((file eca-chat--dictation-file))
             (eca-chat-dictation-cancel)
             (expect eca-chat--dictation-state :to-be nil)
-            (expect (eca-chat-dictation-test--await (lambda () (not (process-live-p process))))
+            (expect (file-exists-p file) :to-be-truthy)
+            ;; Simulate a final write before Emacs delivers the exit notification.
+            (copy-file wav file t)
+            (expect (eca-chat-dictation-test--await (lambda () (not (file-exists-p file))))
                     :to-be-truthy)
-            (expect (file-exists-p file) :to-be nil)))
-        (accept-process-output nil 0.2)
-        (expect 'eca-api-request-async :not :to-have-been-called))
+            (expect 'eca-api-request-async :not :to-have-been-called))))
+
+      (it "keeps a new recording intact when cancel interrupts stop"
+        (setq eca-chat-dictation-record-command (eca-chat-dictation-test--recorder wav 30))
+        (spy-on 'eca-chat--dictation-stop-recorder)
+        (with-current-buffer buffer
+          (eca-chat-dictate)
+          (let ((file eca-chat--dictation-file)
+                next next-file)
+            (expect (eca-chat-dictation-test--await (lambda () (eca-chat--dictation-has-audio-p file)))
+                    :to-be-truthy)
+            (eca-chat-dictation-stop)
+            (eca-chat-dictation-cancel)
+            (eca-chat-dictate)
+            (setq next eca-chat--dictation-process
+                  next-file eca-chat--dictation-file)
+            (expect (eca-chat-dictation-test--await (lambda () (not (file-exists-p file))))
+                    :to-be-truthy)
+            (expect 'eca-api-request-async :not :to-have-been-called)
+            (expect eca-chat--dictation-process :to-be next)
+            (expect eca-chat--dictation-state :to-be 'recording)
+            (expect (file-exists-p next-file) :to-be-truthy)
+            (eca-chat-dictation-cancel)
+            (expect (eca-chat-dictation-test--await (lambda () (not (file-exists-p next-file))))
+                    :to-be-truthy))))
 
       (it "says nothing was recorded when the recorder wrote no audio"
         (setq eca-chat-dictation-record-command
@@ -351,10 +375,11 @@ Emacs draws a character with the first of FONTS having it."
                 (list (expand-file-name invocation-name invocation-directory)
                       "--batch" "-Q" "--eval" "(princ \"no microphone\")")))
         (with-current-buffer buffer
-          (eca-chat-dictate))
-        (expect (eca-chat-dictation-test--await
-                 (lambda () (null (buffer-local-value 'eca-chat--dictation-state buffer))))
-                :to-be-truthy)
+          (eca-chat-dictate)
+          (let ((file eca-chat--dictation-file))
+            (expect (eca-chat-dictation-test--await (lambda () (null eca-chat--dictation-state)))
+                    :to-be-truthy)
+            (expect (file-exists-p file) :to-be nil)))
         (expect 'eca-error :to-have-been-called-with "Nothing was recorded%s" ": no microphone")
         (expect 'eca-api-request-async :not :to-have-been-called))
 
