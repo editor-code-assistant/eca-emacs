@@ -3322,23 +3322,22 @@ Above the prompt field the kill is blocked like other deletions."
       (goto-char prompt-start)
       (string-trim (buffer-substring (point) (point-max))))))
 
-(defun eca-chat--extract-contexts-from-prompt ()
-  "Extract contexts from prompt text properties.
-Resteps a list of context plists found in the prompt field, plus
-raw @path tokens that resolve to existing files or directories
-under a workspace root (e.g. after drilling into a directory
-without finalizing it)."
-  (when-let* ((prompt-start (eca-chat--prompt-field-start-point)))
-    (let ((contexts '())
-          (pos prompt-start)
-          (end (point-max)))
-      (while (< pos end)
-        (when-let* ((context (get-text-property pos 'eca-chat-context-item)))
-          (unless (member context contexts)
-            (push context contexts)))
-        (setq pos (next-single-property-change pos 'eca-chat-context-item nil end)))
-      (append (nreverse contexts)
-              (eca-chat--raw-prompt-contexts)))))
+(defun eca-chat--extract-contexts-from-prompt (prompt)
+  "Extract contexts from the text properties of PROMPT.
+Returns a list of context plists found in PROMPT, plus raw @path
+tokens that resolve to existing files or directories under a
+workspace root (e.g. after drilling into a directory without
+finalizing it)."
+  (let ((contexts '())
+        (pos 0)
+        (end (length prompt)))
+    (while (< pos end)
+      (when-let* ((context (get-text-property pos 'eca-chat-context-item prompt)))
+        (unless (member context contexts)
+          (push context contexts)))
+      (setq pos (next-single-property-change pos 'eca-chat-context-item prompt end)))
+    (append (nreverse contexts)
+            (eca-chat--raw-prompt-contexts prompt))))
 
 (defconst eca-chat--resume-command-regexp
   "\\`/resume\\(?:[[:blank:]]+\\(.+\\)\\)?\\'"
@@ -3361,21 +3360,26 @@ new chats does, the text after it filtering the chats."
           (eca-chat-resume query)
           t)))))
 
-(defun eca-chat--send-prompt (session prompt)
+(defun eca-chat--send-prompt (session prompt &optional queued)
   "Send PROMPT to server for SESSION.
+The contexts of the prompt field go along and the field is cleared.
+If QUEUED, PROMPT left the field earlier: its own contexts go along
+and the field, where the next prompt may be, is left alone.
 Commands the client runs itself, like /resume, run instead, see
 `eca-chat--run-client-command'."
   (when eca-chat--closed
     (user-error (eca-error "This chat is closed")))
   (unless (eca-chat--run-client-command prompt)
-    (let* ((prompt-contexts (eca-chat--extract-contexts-from-prompt))
+    (let* ((prompt-contexts (eca-chat--extract-contexts-from-prompt
+                             (if queued prompt (or (eca-chat--prompt-content) ""))))
            (refined-contexts (->> (append eca-chat--context prompt-contexts)
                                   (-map #'eca-chat--refine-context)
                                   (-keep #'eca-chat--materialize-context))))
       (when eca-chat--welcome-shown (eca-chat--clear))
       (add-to-list 'eca-chat--history prompt)
       (setq eca-chat--history-index -1)
-      (eca-chat--set-prompt "")
+      (unless queued
+        (eca-chat--set-prompt ""))
       (eca-chat--set-chat-loading session t)
       (eca-api-request-async
        session
@@ -3431,7 +3435,7 @@ Commands the client runs itself, like /resume, run instead, see
 (defun eca-chat--send-queued-prompt (session)
   "Send any queued prompt for SESSION."
   (when eca-chat--queued-prompt
-    (eca-chat--send-prompt session eca-chat--queued-prompt)
+    (eca-chat--send-prompt session eca-chat--queued-prompt 'queued)
     (setq-local eca-chat--queued-prompt nil)
     (eca-chat--update-queued-area)))
 
