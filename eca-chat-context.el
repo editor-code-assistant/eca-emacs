@@ -579,30 +579,29 @@ the session workspace roots (including ./ and ../ tokens)."
                  (when (f-exists? expanded) expanded)))
              (eca--session-workspace-folders (eca-session))))))
 
-(defun eca-chat--raw-prompt-contexts ()
-  "Return contexts for raw @path tokens typed in the prompt field.
+(defun eca-chat--raw-prompt-contexts (prompt)
+  "Return contexts for raw @path tokens typed in PROMPT.
 Only workspace-relative tokens are considered: absolute, ~ and
 dot prefixed mentions are already parsed by the server from the
 message text, and tokens already linked to a context chip are
 skipped."
-  (when-let* ((prompt-start (eca-chat--prompt-field-start-point)))
-    (let ((contexts '())
-          (regexp (concat "\\(?:^\\|[^[:alnum:]]\\)"
-                          (regexp-quote eca-chat-context-prefix)
-                          "\\([^[:space:]]+\\)")))
-      (save-excursion
-        (goto-char prompt-start)
-        (while (re-search-forward regexp nil t)
-          (let ((token (match-string-no-properties 1)))
-            (unless (or (get-text-property (match-beginning 1) 'eca-chat-context-item)
-                        (file-name-absolute-p token)
-                        (string-prefix-p "." token))
-              (when-let* ((path (eca-chat--resolve-path-token token)))
-                (let ((context (list :type (if (f-dir? path) "directory" "file")
-                                     :path path)))
-                  (unless (member context contexts)
-                    (push context contexts))))))))
-      (nreverse contexts))))
+  (let ((contexts '())
+        (pos 0)
+        (regexp (concat "\\(?:^\\|[^[:alnum:]]\\)"
+                        (regexp-quote eca-chat-context-prefix)
+                        "\\([^[:space:]]+\\)")))
+    (while (string-match regexp prompt pos)
+      (setq pos (match-end 0))
+      (let ((token (match-string-no-properties 1 prompt)))
+        (unless (or (get-text-property (match-beginning 1) 'eca-chat-context-item prompt)
+                    (file-name-absolute-p token)
+                    (string-prefix-p "." token))
+          (when-let* ((path (eca-chat--resolve-path-token token)))
+            (let ((context (list :type (if (f-dir? path) "directory" "file")
+                                 :path path)))
+              (unless (member context contexts)
+                (push context contexts)))))))
+    (nreverse contexts)))
 
 (defun eca-chat--maybe-finalize-context-token ()
   "Turn a raw @path or #path token before point into a proper item.

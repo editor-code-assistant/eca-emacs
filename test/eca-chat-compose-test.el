@@ -139,7 +139,8 @@
                   :and-call-fake
                   (lambda (_session text)
                     (setq sent (list (eca-chat--prompt-content)
-                                     (eca-chat--extract-contexts-from-prompt)
+                                     (eca-chat--extract-contexts-from-prompt
+                                      (eca-chat--prompt-content))
                                      (eca-chat--normalize-prompt text)))))
           (spy-on 'quit-window)
           (unwind-protect

@@ -2205,31 +2205,87 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
             (make-directory dir)
             (setf (eca--session-workspace-folders session) (list root))
             (spy-on 'eca-session :and-return-value session)
-            (let ((buf (eca-chat-test--make-prompt-buffer
-                        "check @foo.el and @sub/ and @missing.el")))
-              (unwind-protect
-                  (with-current-buffer buf
-                    ;; Built outside `expect': on Emacs 29 buttercup's
-                    ;; interpreted oclosure thunks shadow the `:type'
-                    ;; keyword inside expect args.
-                    (let ((expected (list (list :type "file" :path file)
-                                          (list :type "directory" :path dir))))
-                      (expect (eca-chat--raw-prompt-contexts)
-                              :to-equal expected)))
-                (kill-buffer buf))))
+            ;; Built outside `expect': on Emacs 29 buttercup's
+            ;; interpreted oclosure thunks shadow the `:type'
+            ;; keyword inside expect args.
+            (let ((expected (list (list :type "file" :path file)
+                                  (list :type "directory" :path dir))))
+              (expect (eca-chat--raw-prompt-contexts
+                       "check @foo.el and @sub/ and @missing.el")
+                      :to-equal expected)))
         (delete-directory root t))))
 
   (it "skips chip tokens and absolute or ~ mentions"
-    (let ((session (make-eca--session))
-          (buf (eca-chat-test--make-prompt-buffer "")))
-      (spy-on 'eca-session :and-return-value session)
+    (spy-on 'eca-session :and-return-value (make-eca--session))
+    (expect (eca-chat--raw-prompt-contexts
+             (concat (propertize "@chip.el" 'eca-chat-context-item
+                                 '(:type "file" :path "/x/chip.el"))
+                     " @/absolute/path @~/thing"))
+            :to-be nil)))
+
+(describe "prompts written while the chat runs"
+  (before-each
+    (spy-on 'eca-session :and-return-value (make-eca--session))
+    (spy-on 'eca-api-notify)
+    (spy-on 'eca-api-request-async))
+
+  (dolist (key '(eca-chat--key-pressed-return eca-chat--key-pressed-queue))
+    (it (format "go out with their own files, leaving the draft alone (%s)" key)
+      (let* ((buf (eca-chat-test--make-live-render-buffer "answer"))
+             ;; Windows adds the drive.
+             (paths (mapcar #'expand-file-name
+                            '("/ws/a.el" "/ws/b.el" "/ws/draft.el")))
+             (contexts (mapcar (lambda (path) (list :type "file" :path path))
+                               paths))
+             (chips (mapcar (lambda (context)
+                              (eca-chat--context->str context 'static))
+                            contexts))
+             (draft (concat "then " (nth 2 chips) " too")))
+        (unwind-protect
+            (eca-chat--with-current-buffer buf
+              (setq-local eca-chat--chat-loading t)
+              (dolist (chip (seq-take chips 2))
+                (eca-chat--set-prompt (concat "see " chip))
+                (funcall key))
+              (eca-chat--set-prompt draft)
+              (backward-char 4)
+              (eca-chat--render-content
+               (eca-session) buf "system"
+               (list :type "progress" :state "finished") nil)
+              (let ((sent (plist-get (cdr (spy-calls-args-for
+                                           'eca-api-request-async 0))
+                                     :params)))
+                (expect (plist-get sent :message)
+                        :to-equal (format "see @%s\nsee @%s"
+                                          (nth 0 paths) (nth 1 paths)))
+                (expect (append (plist-get sent :contexts) nil)
+                        :to-equal (seq-take contexts 2)))
+              (expect (equal-including-properties
+                       (eca-chat--prompt-content) draft)
+                      :to-be-truthy)
+              (expect (buffer-substring-no-properties (point) (point-max))
+                      :to-equal " too"))
+          (kill-buffer buf))))))
+
+(describe "eca-chat-send-prompt"
+  (it "sends the files already put in the prompt field, clearing it"
+    (spy-on 'eca-session :and-return-value (make-eca--session))
+    (spy-on 'eca-assert-session-running)
+    (spy-on 'eca-api-request-async)
+    (let ((buf (eca-chat-test--make-live-render-buffer "answer"))
+          (context (list :type "file" :path (expand-file-name "/ws/a.el"))))
+      (spy-on 'eca-chat--get-last-buffer :and-return-value buf)
       (unwind-protect
           (with-current-buffer buf
-            (goto-char (point-max))
-            (insert (propertize "@chip.el" 'eca-chat-context-item
-                                '(:type "file" :path "/x/chip.el")))
-            (insert " @/absolute/path @~/thing")
-            (expect (eca-chat--raw-prompt-contexts) :to-be nil))
+            (eca-chat--set-prompt (eca-chat--context->str context 'static))
+            (eca-chat-send-prompt "explain")
+            (let ((sent (plist-get (cdr (spy-calls-args-for
+                                         'eca-api-request-async 0))
+                                   :params)))
+              (expect (plist-get sent :message) :to-equal "explain")
+              (expect (append (plist-get sent :contexts) nil)
+                      :to-equal (list context)))
+            (expect (eca-chat--prompt-content) :to-equal ""))
         (kill-buffer buf)))))
 
 (describe "eca-chat--maybe-finalize-context-token"
