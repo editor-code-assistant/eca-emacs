@@ -7929,7 +7929,7 @@ Used as fallback when no toolCallId is available."
       (make-overlay block-start (point)))))
 
 (defun eca-chat--collapse-question-block (question text)
-  "Replace the standalone block of QUESTION with TEXT."
+  "Replace the standalone block of QUESTION with TEXT and an empty line."
   (when-let* ((ov (plist-get question :block-ov))
               ((overlay-buffer ov)))
     (let ((start (overlay-start ov))
@@ -7938,8 +7938,10 @@ Used as fallback when no toolCallId is available."
       (delete-overlay ov)
       (save-excursion
         (goto-char start)
-        (delete-region start end)
-        (eca-chat--insert text)))))
+        ;; Without the newline ending it, the block below would start
+        ;; at TEXT, and take it along when updated or deleted.
+        (delete-region start (1- end))
+        (eca-chat--insert text "\n")))))
 
 (defun eca-chat--settle-question (question result response)
   "Settle pending QUESTION, showing RESULT and sending RESPONSE.
@@ -7953,7 +7955,7 @@ when QUESTION was pending, nil when it was already settled."
        (if-let* ((tool-call-id (plist-get question :tool-call-id)))
            (eca-chat--update-expandable-content
             tool-call-id nil (concat result "\n"))
-         (eca-chat--collapse-question-block question (concat result "\n\n")))
+         (eca-chat--collapse-question-block question result))
        (eca-chat--refresh-question-prompt-prefix)
        (eca-chat--refresh-transient-area))
       (eca-api-send-request-response

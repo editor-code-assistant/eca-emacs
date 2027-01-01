@@ -4357,7 +4357,30 @@ QUESTION is a pending question plist, or (:tool-call-id ID)."
       (expect (mapcar #'car (eca-chat-test--responses)) :to-equal '(2 1))
       (expect (text-property-not-all (point-min) (point-max)
                                      'eca-button-on-action nil)
-              :to-be nil))))
+              :to-be nil)))
+
+  ;; Regression: the answer became part of the block right below the
+  ;; question, and went with it.
+  (it "keeps the answer when rolling back to the message below the question"
+    (eca-chat-test--ask session nil 1 '("A1"))
+    (eca-chat-test--render-user-message buf "next" "u1")
+    (eca-chat--with-current-buffer buf
+      (eca-chat-test--press (car eca-chat--pending-questions) "A1")
+      (eca-chat-truncated session (list :chatId "chat-1" :contentId "u1")))
+    (expect (eca-chat-test--history-text buf)
+            :to-match "Question 1\\?\n→ A1\n\n")
+    (expect (eca-chat-test--history-text buf) :not :to-match "next"))
+
+  (it "keeps the answer when the tool call below the question goes on"
+    (eca-chat--with-current-buffer buf
+      (eca-chat-test--ask session nil 1 '("A1"))
+      (eca-chat-test--add-tool-calls session "tc-1")
+      (eca-chat-test--press (car eca-chat--pending-questions) "A1")
+      (eca-chat--render-content
+       session buf "assistant"
+       (eca-chat-test--tool-call-content "toolCalled" "tc-1") nil)
+      (expect (eca-chat-test--history-text buf)
+              :to-match "Question 1\\?\n→ A1\n\nCalled tool: testServer__testTool"))))
 
 (describe "eca-chat--normalize-question-option"
   ;; Regression: a `chat/askQuestion' option that is a plain string or a
