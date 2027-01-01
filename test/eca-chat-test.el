@@ -19,20 +19,19 @@ field.  Returns the buffer.  Caller must kill it."
   (let ((buf (generate-new-buffer " *test-chat-deletion*")))
     (with-current-buffer buf
       ;; History (read-only region).
-      (insert "header")
-      ;; Prompt area starts at the separator newline.
+      (insert "header\n\n")
+      ;; Prompt area starts at the separator.
       (let ((area-start (point)))
-        (insert "\n---")
+        (insert "---")
         (let ((task-start (point)))       ; task area (a space)
-          (insert " ")
-          (let ((progress-start (point))) ; progress area (a newline)
-            (insert "\n")
+          (insert " \n")
+          (let ((progress-start (point))) ; progress area (empty)
             (let ((context-start (point))) ; context area ("@")
               (insert "@\n")
               (let ((prompt-start (point)))
                 (insert prompt-text)
                 ;; Overlays matching the real layout.
-                (overlay-put (make-overlay area-start (1+ area-start))
+                (overlay-put (make-overlay area-start (1+ area-start) nil t)
                              'eca-chat-prompt-area t)
                 (overlay-put (make-overlay task-start task-start)
                              'eca-chat-task-area t)
@@ -900,13 +899,13 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
               (setq timers
                     (eca-chat-test--capture-timers
                      (lambda ()
-                       (dolist (text '("one\n" "two\n" "three\n"))
+                       (dolist (text '("one\n" "two\n" "three"))
                          (eca-chat-test--receive
                           session buf (list :type "text" :text text))))))
               (eca-chat-test--run-timer (car (last timers)))
               (expect (buffer-substring-no-properties (point-min) (point-max))
                       :to-equal (concat (substring before 0 at)
-                                        "one\ntwo\nthree\n" (substring before at)))
+                                        "one\ntwo\nthree\n\n" (substring before at)))
               (expect (point) :to-equal (marker-position cursor))
               (expect (point) :to-equal (eca-chat--prompt-field-start-point))
               (expect (length (spy-calls-all 'eca-chat--viewing-bottom-p))
@@ -1693,7 +1692,7 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
             (expect (eca-chat--prompt-block-broken-p) :to-be nil)
             (expect (buffer-substring-no-properties
                      (point-min) (eca-chat--prompt-field-start-point))
-                    :to-equal "header\n--- \n@\n"))
+                    :to-equal "header\n\n--- \n@\n"))
         (kill-buffer buf))))
 
   (it "keeps backward-kill-sexp inside the prompt field"
@@ -1743,7 +1742,7 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
 (defun eca-chat-test--transient-text ()
   "Return the text between the progress area and the context line."
   (buffer-substring-no-properties
-   (1+ (overlay-end (eca-chat--prompt-progress-field-ov)))
+   (overlay-end (eca-chat--prompt-progress-field-ov))
    (overlay-start (eca-chat--prompt-context-field-ov))))
 
 (describe "eca-chat--refresh-transient-area"
@@ -1758,7 +1757,7 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
             (eca-chat--refresh-transient-area)
             ;; The stop button is a pill, padded with spaces.
             (expect (eca-chat-test--transient-text)
-                    :to-equal (concat eca-chat-prompt-prefix-loading " stop \n"))
+                    :to-equal "  stop \n\n")
             (expect (eca-chat-test--context-text buf) :to-equal "@")
             (expect (eca-chat-test--prompt-text buf) :to-equal "foo")
             (expect (eca-chat--prompt-block-broken-p) :to-be nil))
@@ -1773,10 +1772,10 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
             (setq-local eca-chat--queued-prompt "queue me")
             (eca-chat--refresh-transient-area)
             (expect (eca-chat-test--transient-text)
-                    :to-equal (concat eca-chat-prompt-prefix-loading " stop \n"
-                                      ;; Pills drop the brackets of [-].
+                    ;; Pills drop the brackets of [-].
+                    :to-equal (concat "  stop \n"
                                       "Steering: steer me  - \n"
-                                      "Queued: queue me  - \n"))
+                                      "Queued: queue me  - \n\n"))
             (expect (eca-chat-test--context-text buf) :to-equal "@"))
         (kill-buffer buf))))
 
@@ -1789,14 +1788,13 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
             (eca-chat--refresh-transient-area)
             (eca-chat--refresh-transient-area)
             (expect (eca-chat-test--transient-text)
-                    :to-equal (concat eca-chat-prompt-prefix-loading " stop \n"
-                                      "Queued: queue me  - \n"))
+                    :to-equal "  stop \nQueued: queue me  - \n\n")
             (setq-local eca-chat--chat-loading nil)
             (setq-local eca-chat--queued-prompt nil)
             (eca-chat--refresh-transient-area)
             (expect (buffer-substring-no-properties
                      (point-min) (eca-chat--prompt-field-start-point))
-                    :to-equal "header\n--- \n@\n")
+                    :to-equal "header\n\n--- \n@\n")
             (expect (eca-chat-test--prompt-text buf) :to-equal "foo"))
         (kill-buffer buf))))
 
@@ -1823,9 +1821,7 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
               (eca-chat--refresh-transient-area)
               (expect (buffer-substring-no-properties
                        (eca-chat--prompt-area-start-point) (point-max))
-                      :to-equal (concat "\n--- \n"
-                                        eca-chat-prompt-prefix-loading " stop \n"
-                                        "@\n"))
+                      :to-equal "--- \n  stop \n\n@\n")
               (expect (buffer-substring-no-properties
                        (overlay-start chip-ov) (overlay-end chip-ov))
                       :to-equal "@")
@@ -1886,7 +1882,7 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
               ;; Structure untouched: no rebuild happened.
               (expect (buffer-substring-no-properties
                        (point-min) (eca-chat--prompt-field-start-point))
-                      :to-equal "header\n--- \n@\n")))
+                      :to-equal "header\n\n--- \n@\n")))
         (kill-buffer buf))))
 
   (it "rebuilds the prompt block markup when corrupted"
@@ -1972,11 +1968,11 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
             (let ((sep (eca-chat--prompt-area-start-point))
                   (prog (overlay-start (eca-chat--prompt-progress-field-ov)))
                   (ctx (overlay-start (eca-chat--prompt-context-field-ov))))
-              ;; The separator newline and the "---" text are read-only.
+              ;; The separator is read-only.
               (goto-char sep)
               (expect (insert "x") :to-throw 'text-read-only)
-              ;; The task area (last char before the progress) is read-only.
-              (goto-char (1- prog))
+              ;; The task area, up to the newline before the progress, is read-only.
+              (goto-char (- prog 2))
               (expect (insert "x") :to-throw 'text-read-only)
               ;; The progress area start stays editable.
               (goto-char prog)
@@ -2040,6 +2036,264 @@ VISIBLE is the value `pos-visible-in-window-p' returns."
             (expect (get-text-property (point-min) 'read-only) :to-be t)
             (expect changes :to-be nil)
             (expect buffer-undo-list :to-be nil))
+        (kill-buffer buf)))))
+
+(defun eca-chat-test--shown-prompt-block ()
+  "Return the lines shown from the last line of the chat to the context line."
+  (let ((pos (save-excursion
+               (goto-char (eca-chat--content-insertion-point))
+               (skip-chars-backward "\n")
+               (line-beginning-position)))
+        (status-ov (eca-chat--prompt-progress-field-ov))
+        (shown ""))
+    (while (< pos (eca-chat--prompt-field-start-point))
+      (when (= pos (overlay-start status-ov))
+        (setq shown (concat shown (overlay-get status-ov 'before-string))))
+      (unless (invisible-p pos)
+        (setq shown (concat shown
+                            (when (eq (char-before pos) ?\n)
+                              (get-text-property pos 'line-prefix))
+                            (string (char-after pos)))))
+      (cl-incf pos))
+    (mapcar #'string-trim (split-string (substring-no-properties shown) "\n"))))
+
+(describe "Prompt block layout"
+  (it "shows one empty line above the separator while an answer grows"
+    (with-temp-buffer
+      (let ((eca--chat-init-session (make-eca--session))
+            (eca--chat-init-skip-welcome t))
+        (eca-chat-mode))
+      (eca-chat--allow-write
+       (eca-chat--add-text-content "text")
+       (expect (eca-chat-test--shown-prompt-block)
+               :to-equal '("text" "" "---" "@" ""))
+       (eca-chat--add-text-content "\n\nmore")
+       (expect (eca-chat-test--history-text (current-buffer))
+               :to-equal "text\n\nmore\n\n"))))
+
+  (it "adds below the chat whatever the separator"
+    (dolist (case '(("" . "") ("\n" . "") ("\n---" . "---")))
+      (let* ((eca-chat-prompt-separator (car case))
+             (buf (eca-chat-test--make-live-render-buffer "One")))
+        (unwind-protect
+            (eca-chat--with-current-buffer buf
+              (eca-chat--add-paragraph "Two")
+              (expect (eca-chat-test--history-text buf) :to-equal "One\n\nTwo\n\n")
+              (expect (eca-chat-test--shown-prompt-block)
+                      :to-equal (list "Two" "" (cdr case) "@" "")))
+          (kill-buffer buf)))))
+
+  (it "shows one empty line above the separator under an open block"
+    (with-temp-buffer
+      (let ((shown '("▍ › ▍ Reading" "▍" "" "---" "@" ""))
+            (eca--chat-init-session (make-eca--session))
+            (eca--chat-init-skip-welcome t))
+        (eca-chat-mode)
+        (eca-chat--allow-write
+         (eca-chat--add-expandable-content "agent" "explorer" "")
+         (eca-chat--add-expandable-content "tool" "Reading" "output" "agent")
+         (eca-chat--expandable-content-toggle "agent")
+         (expect (eca-chat-test--shown-prompt-block) :to-equal shown)))))
+
+  (it "starts a new text after a tool call that shows no block"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session)))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-assistant-text session buf "Before")
+            (dolist (type '("toolCallPrepare" "toolCalled"))
+              (eca-chat-test--render-assistant
+               session buf
+               (list :type type :id "t1" :name "task" :server "eca"
+                     :arguments '(:op "plan")
+                     :details (eca-chat-test--task-details "Do it"))))
+            (eca-chat-test--render-assistant-text session buf "After")
+            (eca-chat--stream-flush)
+            (expect (eca-chat-test--history-text buf)
+                    :to-equal "Before\n\nAfter\n\n")
+            (eca-chat--refresh-copy-scopes)
+            (eca-chat-copy-at-point t)
+            (expect (current-kill 0) :to-equal "After"))
+        (kill-buffer buf))))
+
+  (it "goes on with a text after an update of a block above it"
+    (let ((buf (eca-chat-test--make-live-render-buffer ""))
+          (session (make-eca--session))
+          (hook (list :type "hookActionStarted" :actionType "shell" :id "h1" :name "lint")))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat-test--render-assistant session buf hook)
+            (eca-chat-test--render-assistant-text session buf "One")
+            (eca-chat-test--render-assistant
+             session buf (append (list :type "hookActionFinished" :status 0) hook))
+            (eca-chat-test--render-assistant-text session buf " two")
+            (eca-chat--stream-flush)
+            (expect (eca-chat-test--history-text buf) :to-match "\n\nOne two\n\n\\'"))
+        (kill-buffer buf))))
+
+  (it "starts a new text with a new turn, not with a new request of it"
+    ;; A follow-up of a hook shows no user message between the turns,
+    ;; and not all providers report the usage of a turn.
+    (let* ((buf (eca-chat-test--make-live-render-buffer ""))
+           (session (make-eca--session :chats (list (cons "chat-1" buf)))))
+      (cl-flet ((status (status)
+                  (eca-chat-status-changed
+                   session (list :chatId "chat-1" :status status))))
+        (unwind-protect
+            (eca-chat--with-current-buffer buf
+              (status "running")
+              (eca-chat-test--render-assistant-text session buf "One")
+              (status "running")
+              (eca-chat-test--render-assistant-text session buf " two")
+              (status "idle")
+              (status "running")
+              (eca-chat-test--render-assistant-text session buf "Three")
+              (status "idle")
+              (expect (eca-chat-test--history-text buf)
+                      :to-equal "One two\n\nThree\n\n"))
+          (kill-buffer buf)))))
+
+  (it "goes on with a text after the prompt block was rebuilt"
+    (let ((buf (eca-chat-test--make-live-render-buffer "One")))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (eca-chat--rebuild-prompt-area)
+            (eca-chat--add-text-content " two")
+            (expect (eca-chat-test--history-text buf) :to-equal "One two\n\n"))
+        (kill-buffer buf))))
+
+  (it "keeps the tasks below the separator after the prompt block was rebuilt"
+    (let* ((buf (eca-chat-test--make-live-render-buffer "One"))
+           (session (make-eca--session))
+           (finish-task (lambda (&rest subjects)
+                          (eca-chat--render-content
+                           session buf "assistant"
+                           (eca-chat-test--task-tool-call-content
+                            "toolCalled" "task-1" nil
+                            (apply #'eca-chat-test--task-details subjects))
+                           nil))))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            (funcall finish-task "First")
+            (eca-chat--rebuild-prompt-area)
+            (expect (eca-chat-test--shown-prompt-block)
+                    :to-equal '("One" "" "---" "▍ Tasks  (0/1)" "" "@" ""))
+            (funcall finish-task "First" "Second")
+            (expect (eca-chat-test--history-text buf) :to-equal "One\n\n")
+            (expect (eca-chat-test--shown-prompt-block)
+                    :to-equal '("One" "" "---" "▍ Tasks  (0/2)" "" "@" "")))
+        (kill-buffer buf))))
+
+  (it "shows the status, stop and the task between single empty lines"
+    (let ((buf (eca-chat-test--make-live-render-buffer "text"))
+          (session (make-eca--session)))
+      (unwind-protect
+          (eca-chat--with-current-buffer buf
+            ;; The status is not known yet right after sending a prompt.
+            (eca-chat--set-chat-loading session t)
+            (expect (eca-chat-test--shown-prompt-block)
+                    :to-equal '("text" "" "---" "⏳   stop" "" "@" ""))
+            ;; Its button works from the keyboard too.
+            (spy-on 'eca-chat--stop-prompt)
+            (goto-char (point-min))
+            (search-forward "stop")
+            (backward-char)
+            (call-interactively (key-binding (kbd "RET")))
+            (expect 'eca-chat--stop-prompt :to-have-been-called)
+            (setq-local eca-chat--progress-text "Calling tool")
+            (setq-local eca-chat--task-state
+                        (eca-chat-test--task-details "Do it"))
+            (eca-chat--render-task-widget)
+            ;; Undo in the prompt must not change the task area.
+            (expect buffer-undo-list :to-be nil)
+            (setq-local eca-chat--queued-prompt "queue me")
+            (eca-chat--refresh-transient-area)
+            (expect (eca-chat-test--shown-prompt-block)
+                    :to-equal '("text" "" "---" "▍ Tasks  (0/1)" ""
+                                "⏳ Calling tool      stop"
+                                "Queued: queue me  -" "" "@" ""))
+            ;; Nothing left to stop, but the turn goes on until it ends.
+            (eca-chat--set-chat-loading session 'stopping)
+            (expect (nth 5 (eca-chat-test--shown-prompt-block))
+                    :to-equal "⏳ Calling tool")
+            (setq-local eca-chat--queued-prompt nil)
+            (eca-chat--spinner-stop)
+            (eca-chat--set-chat-loading session nil)
+            (expect (eca-chat-test--shown-prompt-block)
+                    :to-equal '("text" "" "---" "▍ Tasks  (0/1)" "" "@" ""))
+            (expect (eca-chat--prompt-block-broken-p) :to-be nil))
+        (with-current-buffer buf
+          (when (timerp eca-chat--stopping-safety-timer)
+            (cancel-timer eca-chat--stopping-safety-timer))
+          (when (timerp eca-chat--modeline-timer)
+            (cancel-timer eca-chat--modeline-timer)))
+        (kill-buffer buf))))
+
+  (it "can be stopped once the chat is fontified"
+    ;; Font-lock drops what keeps the text after the read-only chat and
+    ;; separator editable.
+    (with-temp-buffer
+      (let* ((session (make-eca--session))
+             (eca--chat-init-session session)
+             (eca--chat-init-skip-welcome t))
+        (spy-on 'eca-api-notify)
+        (eca-chat-mode)
+        (eca-chat--allow-write
+         (eca-chat--add-text-content "text")
+         (eca-chat--set-chat-loading session t)
+         (eca-chat--protect-non-prompt))
+        (font-lock-ensure (point-min) (point-max))
+        (eca-chat--stop-prompt session)
+        (expect (eca-chat-test--shown-prompt-block)
+                :to-equal '("text" "" "---" "⏳" "" "@" ""))
+        ;; Like the timer for a server that never confirms the stop.
+        (eca-chat--set-chat-loading session nil)
+        (expect (eca-chat-test--shown-prompt-block)
+                :to-equal '("text" "" "---" "@" "")))))
+
+  (it "shows an added segment under the status, even when it is the first"
+    (let ((buf (eca-chat-test--make-live-render-buffer "text"))
+          (eca-chat-transient-area-segments
+           (cons (lambda () "mine\n") eca-chat-transient-area-segments)))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq-local eca-chat--chat-loading t)
+            (eca-chat--refresh-transient-area)
+            (expect (eca-chat-test--shown-prompt-block)
+                    :to-equal '("text" "" "---" "⏳   stop" "mine" "" "@" "")))
+        (kill-buffer buf))))
+
+  (it "shows a status without a running prompt on its own line"
+    (let ((buf (eca-chat-test--make-live-render-buffer "text")))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq-local eca-chat--progress-text "Logging in")
+            (setq-local eca-chat--progress-start-time (current-time))
+            (eca-chat--refresh-progress buf)
+            (expect (eca-chat-test--shown-prompt-block)
+                    :to-equal '("text" "" "---" "⏳ Logging in    0s" "" "@" ""))
+            ;; Without a face, the empty line takes the one of the context
+            ;; after it, like the underline of a file.
+            (let ((shown (overlay-get (eca-chat--prompt-progress-field-ov)
+                                      'before-string)))
+              (expect (get-text-property (1- (length shown)) 'face shown)
+                      :to-be 'default)
+              (expect (get-text-property (string-match "0s" shown)
+                                         'font-lock-face shown)
+                      :to-be 'eca-chat-time-face)
+              (expect (get-text-property (string-match "0s" shown) 'face shown)
+                      :to-be nil)))
+        (kill-buffer buf))))
+
+  (it "shows one hourglass when the status has its own"
+    (let ((buf (eca-chat-test--make-live-render-buffer "text")))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq-local eca-chat--progress-text "⏳ Rate limited. Retrying in 20s")
+            (eca-chat--refresh-progress buf)
+            (expect (eca-chat-test--shown-prompt-block)
+                    :to-equal '("text" "" "---" "⏳ Rate limited. Retrying in 20s"
+                                "" "@" "")))
         (kill-buffer buf)))))
 
 (describe "eca-chat completion trigger detection"
@@ -3423,9 +3677,7 @@ COLORS is a list of the cubes and prompt colors of the logo."
                 (expect
                  (eca-chat--render-content session buf "system" content nil)
                  :not :to-throw))
-              ;; The trailing turn-end newline was appended at the
-              ;; `point-max' fallback insertion point.
-              (expect (buffer-string) :to-equal "content\n"))
+              (expect (buffer-string) :to-equal "content"))
           (kill-buffer buf))))))
 
 (describe "eca-chat-content-received"
@@ -4549,7 +4801,7 @@ QUESTION is a pending question plist, or (:tool-call-id ID)."
             (expect (eca-chat--load-older-control-region) :to-be nil)
             (expect (eca-chat-test--history-text buf)
                     :to-match (concat "\\`You[^\n]*\nold question\n\nold answer\n\n"
-                                      "You[^\n]*\nnew question\n\nnew answer\n\\'"))
+                                      "You[^\n]*\nnew question\n\nnew answer\n\n\\'"))
             (expect eca-chat--last-user-message-pos
                     :to-equal (eca-chat--expandable-block-end "u9")))
         (kill-buffer buf)))))
@@ -4582,12 +4834,12 @@ QUESTION is a pending question plist, or (:tool-call-id ID)."
               (expect (eca-chat--content-insertion-point) :to-equal (point-min))))
         (kill-buffer buf))))
 
-  (it "falls back to just before the prompt area when override is nil"
+  (it "falls back to the prompt area when override is nil"
     (let ((buf (eca-chat-test--make-prompt-buffer "hi")))
       (unwind-protect
           (with-current-buffer buf
             (expect (eca-chat--content-insertion-point)
-                    :to-equal (1- (eca-chat--prompt-area-start-point))))
+                    :to-equal (eca-chat--prompt-area-start-point)))
         (kill-buffer buf))))
 
   (it "falls back to point-max when the prompt area overlay is missing"
@@ -4675,13 +4927,13 @@ QUESTION is a pending question plist, or (:tool-call-id ID)."
 
   (it "joins an older page to a block, a notice, a prompt or text with an empty line"
     (dolist (case '(("user" (:type "text" :text "new question" :contentId "u9")
-                     "\n\nYou[^\n]*\nnew question\n\n\n")
+                     "\n\nYou[^\n]*\nnew question\n\n")
                     ("system" (:type "text" :text "Compacted chat")
                      "\n\nCompacted chat\n\n")
                     ("assistant" (:type "reasonStarted" :id "r9")
-                     "\n\nThinking\\.\\.\\.\n\n\n")
+                     "\n\nThinking\\.\\.\\.\n\n")
                     ("assistant" (:type "text" :text "new text")
-                     "\n\nnew text\n")))
+                     "\n\nnew text\n\n")))
       (let ((buf (eca-chat-test--make-live-render-buffer ""))
             (session (make-eca--session))
             (eca-chat-stream-flush-interval nil))
@@ -4908,19 +5160,21 @@ When FINISH? is non-nil, then its `finished' progress, as live."
           (eca-chat-stream-flush-interval nil))
       (unwind-protect
           (progn
-            (eca-chat-test--render-turn buf "Done.\n" t)
+            (eca-chat-test--render-turn buf "Done." t)
             (expect (eca-chat-test--history-text buf)
                     :to-match (concat "\\`Done\\.\n" eca-chat-test--turn-usage-re "\n")))
         (kill-buffer buf))))
 
-  (it "starts on a line of its own under an answer not ending one"
+  (it "ends the answer, so that the next one starts a new text"
     (let ((buf (eca-chat-test--make-live-render-buffer ""))
           (eca-chat-stream-flush-interval nil))
       (unwind-protect
           (progn
-            (eca-chat-test--render-turn buf "Done." t)
+            (eca-chat-test--render-turn buf "One")
+            (eca-chat-test--render-turn buf "Two")
             (expect (eca-chat-test--history-text buf)
-                    :to-match (concat "\\`Done\\.\n" eca-chat-test--turn-usage-re "\n")))
+                    :to-match (concat "\\`One\n" eca-chat-test--turn-usage-re "\n\n"
+                                      "Two\n" eca-chat-test--turn-usage-re "\n\n\\'")))
         (kill-buffer buf))))
 
   (it "goes after the answer still streaming"
@@ -4928,7 +5182,7 @@ When FINISH? is non-nil, then its `finished' progress, as live."
           (eca-chat-stream-flush-interval 60))
       (unwind-protect
           (progn
-            (eca-chat-test--render-turn buf "Done.\n")
+            (eca-chat-test--render-turn buf "Done.")
             (expect (eca-chat-test--history-text buf)
                     :to-match (concat "\\`Done\\.\n" eca-chat-test--turn-usage-re "\n")))
         (when (buffer-live-p buf)
@@ -4960,7 +5214,7 @@ When FINISH? is non-nil, then its `finished' progress, as live."
           kill-ring-yank-pointer)
       (unwind-protect
           (progn
-            (eca-chat-test--render-turn buf "Done.\n" t)
+            (eca-chat-test--render-turn buf "Done." t)
             (with-current-buffer buf
               (goto-char (point-min))
               (search-forward "Done")
@@ -5016,7 +5270,7 @@ When FINISH? is non-nil, then its `finished' progress, as live."
           (eca-chat-turn-usage-format nil))
       (unwind-protect
           (progn
-            (eca-chat-test--render-turn buf "Done.\n")
+            (eca-chat-test--render-turn buf "Done.")
             (expect (eca-chat-test--history-text buf) :to-equal "Done.\n\n"))
         (kill-buffer buf))))
 
@@ -5083,26 +5337,6 @@ When FINISH? is non-nil, then its `finished' progress, as live."
             (eca-chat-test--render-user-message buf "next question" "u1")
             (expect (eca-chat-test--history-text buf)
                     :to-match (concat "\\`Final answer\\.\n\n"
-                                      eca-chat-test--header-re "next question\n")))
-        (kill-buffer buf))))
-
-  (it "leaves a single empty line when the answer already ends a line"
-    (let ((buf (eca-chat-test--make-live-render-buffer "Final answer.\n")))
-      (unwind-protect
-          (progn
-            (eca-chat-test--render-user-message buf "next question" "u1")
-            (expect (eca-chat-test--history-text buf)
-                    :to-match (concat "\\`Final answer\\.\n\n"
-                                      eca-chat-test--header-re "next question\n")))
-        (kill-buffer buf))))
-
-  (it "does not add another empty line after a collapsed block"
-    (let ((buf (eca-chat-test--make-live-render-buffer "Reading foo.el\n\n")))
-      (unwind-protect
-          (progn
-            (eca-chat-test--render-user-message buf "next question" "u1")
-            (expect (eca-chat-test--history-text buf)
-                    :to-match (concat "\\`Reading foo\\.el\n\n"
                                       eca-chat-test--header-re "next question\n")))
         (kill-buffer buf))))
 
@@ -5179,7 +5413,7 @@ When FINISH? is non-nil, then its `finished' progress, as live."
               (eca-chat-test--render-assistant-text session buf "More")
               ;; Adjacent notices share one empty line.
               (expect (eca-chat-test--history-text buf)
-                      :to-equal "Answer\n\nPrompt stopped\n\n  step 1\n  step 2\n\nMore\n")
+                      :to-equal "Answer\n\nPrompt stopped\n\n  step 1\n  step 2\n\nMore\n\n")
               (goto-char (point-min))
               (search-forward "Prompt")
               (expect (get-text-property (point) 'font-lock-face)
@@ -5199,7 +5433,7 @@ When FINISH? is non-nil, then its `finished' progress, as live."
             (eca-chat-test--render-assistant-text session buf "More")
             (eca-chat-test--stream-flush buf)
             (expect (eca-chat-test--history-text buf)
-                    :to-equal "Answer\n\nPrompt stopped\n\nOther\n\nMore\n"))
+                    :to-equal "Answer\n\nPrompt stopped\n\nOther\n\nMore\n\n"))
         (when (buffer-live-p buf)
           (eca-chat-test--stream-flush buf)
           (kill-buffer buf)))))
@@ -5267,7 +5501,7 @@ When FINISH? is non-nil, then its `finished' progress, as live."
                                       "Calling tool: [^\n]*\n"
                                       "Calling tool: [^\n]*\n"
                                       "Thought 3s\n\n"
-                                      "The bug is in foo\\.clj\\.\n\\'"))
+                                      "The bug is in foo\\.clj\\.\n\n\\'"))
             ;; A visible newline ends the line before each label, so
             ;; that its line starts with the label, whose `line-prefix'
             ;; draws the bar and chevron.
@@ -5292,7 +5526,7 @@ When FINISH? is non-nil, then its `finished' progress, as live."
               (expect (eca-chat-test--visible-history-text buf)
                       :to-match "\\`Calling tool: [^\n]*\nCalling tool: [^\n]*\n")
               (expect (eca-chat-test--visible-history-text buf)
-                      :to-match "[^\n]\n\nCalling tool: [^\n]*\n\n\n\\'")
+                      :to-match "[^\n]\n\nCalling tool: [^\n]*\n\n\\'")
               (expect (eca-chat-test--block-shown "t2") :to-match "Tool: testTool")
               (eca-chat--expandable-content-toggle "t2" t t)
               (expect (eca-chat-test--visible-history-text buf) :to-equal stacked)))
@@ -5395,7 +5629,7 @@ When FINISH? is non-nil, then its `finished' progress, as live."
             (expect (eca-chat-test--visible-history-text buf)
                     :to-match "Thinking\\.\\.\\.\nCalling tool: [^\n]*\n\n")
             (expect (eca-chat-test--visible-history-text buf)
-                    :to-match "\n\nCalling tool: [^\n]*\n\n\n\\'"))
+                    :to-match "\n\nCalling tool: [^\n]*\n\n\\'"))
         (kill-buffer buf))))
 
   (it "stacks the last block of an older page with the first one below"
@@ -6656,11 +6890,11 @@ The prefix is returned without its text properties."
                     :to-equal "Zero. First line\nSecond line\n\n")
             (eca-chat-test--render-assistant-text session buf "After.")
             (expect (eca-chat-test--history-text buf)
-                    :to-equal "Thinking...\nZero. First line\nSecond line\n\n\nAfter.\n")
+                    :to-equal "Thinking...\nZero. First line\nSecond line\n\n\nAfter.\n\n")
             (eca-chat--expandable-content-toggle "r1" t t)
             (eca-chat--expandable-content-toggle "r1" t nil)
             (expect (eca-chat-test--history-text buf)
-                    :to-equal "Thinking...\nZero. First line\nSecond line\n\n\nAfter.\n"))
+                    :to-equal "Thinking...\nZero. First line\nSecond line\n\n\nAfter.\n\n"))
         (kill-buffer buf))))
 
   (it "renders nested blocks an empty line apart, the first one under the label"
@@ -6688,7 +6922,7 @@ The prefix is returned without its text properties."
             (expect (eca-chat-test--block-shown "p")
                     :to-equal "One\n\nTwo\n\nDone\n\nThree\n\n")
             (expect (eca-chat-test--history-text buf)
-                    :to-equal "Parent\nOne\n\nTwo\n\nDone\n\nThree\n\n\n\n"))
+                    :to-equal "Parent\nOne\n\nTwo\n\nDone\n\nThree\n\n\n"))
         (kill-buffer buf))))
 
   (it "replaces the queued chunks when updated without appending"
@@ -9063,7 +9297,7 @@ the turn not finished yet."
             (eca-chat-test--finish-turn buf 'stopping)
             (expect (eca-chat-test--history-text buf)
                     :to-match (concat "Sunny, windy later\\.\n+Prompt stopped"
-                                      eca-chat-test--sources-re "\\'")))
+                                      eca-chat-test--sources-re "\n\\'")))
         (kill-buffer buf))))
 
   (it "are dropped when the next turn starts before theirs finished"
@@ -10391,7 +10625,7 @@ DETAILS is the task state details plist sent with toolCalled."
                 (setq-local eca-chat--task-state nil)
                 (eca-chat--render-task-widget)
                 (expect (buffer-string) :to-equal empty))
-              (expect shown :to-match "^---[^\n]*\nTasks  (0/1)\n\n \n@")))
+              (expect shown :to-match "^---[^\n]*\nTasks  (0/1)\n \n@")))
         (kill-buffer buf)))))
 
 ;; ---------------------------------------------------------------------------

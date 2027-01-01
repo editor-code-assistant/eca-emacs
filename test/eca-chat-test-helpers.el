@@ -5,13 +5,12 @@
 
 (defun eca-chat-test--make-live-render-buffer (content)
   "Create a render buffer laid out like a real chat: CONTENT then prompt block.
-Mirrors `eca-chat--clear' followed by `eca-chat--insert-prompt-string',
-so the content insertion point sits right before the newline that
-precedes the prompt separator.  Caller must kill the buffer."
+CONTENT is text of the assistant.  Caller must kill the buffer."
   (let ((buf (generate-new-buffer " *test-chat-live*")))
     (with-current-buffer buf
-      (insert content "\n")
       (eca-chat--insert-prompt-string)
+      (unless (string-empty-p content)
+        (eca-chat--add-text-content content))
       (setq major-mode 'eca-chat-mode)
       (setq-local eca-chat--id "chat-1")
       (setq-local eca-chat-expandable--id->ov (make-hash-table :test 'equal)))

@@ -23,7 +23,6 @@
 The session its `eca-session' gives says openai transcribes."
   (let ((buffer (generate-new-buffer " *eca-dictation-test*")))
     (with-current-buffer buffer
-      (insert "\n")
       (setq major-mode 'eca-chat-mode)
       (setq-local eca-chat--id "chat-1")
       (setq-local eca-chat--selected-model "openai/gpt-5")
