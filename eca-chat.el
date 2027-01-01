@@ -5051,6 +5051,19 @@ the final ensure at end-of-stream still runs."
                       (or eca-chat--last-user-message-pos (point-min))
                       (point-max)))))))))))
 
+(defun eca-chat--copied-text (extract beg end &optional delete)
+  "Return the text from BEG to END without what only draws the chat.
+That is the bars of its blocks and what shows instead of some of its
+text, like bullets.  EXTRACT returns the text, deleting it if DELETE."
+  (let ((text (funcall extract beg end delete)))
+    ;; Undoing a kill inserts the very same string.  Otherwise it is new
+    ;; already, and a second copy slows down moving with a long selection.
+    (when delete
+      (setq text (copy-sequence text)))
+    (remove-list-of-text-properties 0 (length text)
+                                    '(display line-prefix wrap-prefix) text)
+    text))
+
 (defun eca-chat--copy-region-text (beg end)
   "Return plain text between BEG and END."
   (buffer-substring-no-properties beg end))
@@ -5679,6 +5692,8 @@ CHILD, NAME, DOCSTRING and BODY are passed down."
   (setq-local scroll-margin 0)
   ;; The spinner is padded with trailing spaces to keep a fixed width.
   (setq-local show-trailing-whitespace nil)
+  (add-function :around (local 'filter-buffer-substring-function)
+                #'eca-chat--copied-text)
   (hl-line-mode -1)
   (setq-local eca-chat--history '())
   (setq-local eca-chat--history-index -1)
