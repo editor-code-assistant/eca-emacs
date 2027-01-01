@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bugfix: text copied from a chat took the bars of its blocks and the bullets of its lists along when yanked into another buffer.
 - `ask_user` questions render as Markdown and every line keeps the bar of their block; only the bar and `Q:` have `eca-chat-question-face` now. Bugfix: rolling back to a message right below a question could delete its answer too.
 - Bugfix: loading older messages could hide parts of the chat or fail when a tool call and its result were on different pages.
 - Set `eca-chat-show-tool-call-status-symbols` to show status symbols alongside colored tool call bars and in background job buttons.

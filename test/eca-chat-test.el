@@ -2773,6 +2773,33 @@ ROOTS are the workspace roots."
         (eca-chat-mode)
         (expect (local-variable-p 'markdown-list-item-bullets) :to-be nil)))))
 
+(describe "copying text from a chat"
+
+  (it "leaves out what only draws the chat, keeping files of the prompt"
+    (let (kill-ring kill-ring-yank-pointer interprogram-cut-function)
+      (with-temp-buffer
+        (let ((eca--chat-init-session (make-eca--session))
+              (eca--chat-init-skip-welcome t)
+              (shown (list 'display "•" 'line-prefix "▍ " 'wrap-prefix "▍ "))
+              (file (list 'eca-chat-item-type 'filepath)))
+          (eca-chat-mode)
+          (let ((inhibit-read-only t)
+                (text (concat (apply #'propertize "- one" shown)
+                              (apply #'propertize "#a.el" file))))
+            (erase-buffer)
+            (insert text)
+            (setq buffer-undo-list nil)
+            (copy-region-as-kill (point-min) (point-max))
+            (expect (car kill-ring) :to-equal "- one#a.el")
+            (expect (text-properties-at 0 (car kill-ring)) :to-be nil)
+            (expect (text-properties-at 5 (car kill-ring)) :to-equal file)
+            (kill-region (point-min) (point-max))
+            (expect (text-properties-at 0 (car kill-ring)) :to-be nil)
+            ;; The chat itself keeps them, also when it gets the text back.
+            (primitive-undo 1 buffer-undo-list)
+            (expect (get-text-property (point-min) 'line-prefix)
+                    :to-equal "▍ ")))))))
+
 (defun eca-chat-test--insert-history (&rest texts)
   "Insert TEXTS before the prompt; a cons (header . TEXT) is a header."
   (let ((inhibit-read-only t))
